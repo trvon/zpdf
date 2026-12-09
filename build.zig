@@ -30,6 +30,24 @@ pub fn build(b: *std.Build) void {
 
     b.installArtifact(shared_lib);
 
+    // Static C API for hosts that link zpdf into their own image (the yams
+    // zyp plugin). Loading libzpdf.dylib beside a plugin lets the plugin bind
+    // to libzpdf's linker-defined ___dso_handle, so the plugin's exit-time
+    // destructors outlive a dlclose of the plugin.
+    const capi_static = b.addLibrary(.{
+        .linkage = .static,
+        .name = "zpdf_capi",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/capi.zig"),
+            .target = target,
+            .optimize = optimize,
+            .pic = true,
+        }),
+    });
+    capi_static.bundle_compiler_rt = true;
+
+    b.installArtifact(capi_static);
+
     const shared_step = b.step("shared", "Build shared library for FFI");
     shared_step.dependOn(&shared_lib.step);
 
