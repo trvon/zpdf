@@ -181,7 +181,7 @@ pub const MarkdownRenderer = struct {
         defer size_counts.deinit();
 
         for (spans) |span| {
-            const size_key: i32 = @intFromFloat(span.font_size * 10); // 0.1pt precision
+            const size_key = std.math.lossyCast(i32, span.font_size * 10); // 0.1pt precision
             const entry = size_counts.getOrPut(size_key) catch continue;
             if (!entry.found_existing) {
                 entry.value_ptr.* = 0;
@@ -233,8 +233,8 @@ pub const MarkdownRenderer = struct {
         const line_threshold: f64 = 3.0;
         std.mem.sort(TextSpan, sorted, line_threshold, struct {
             fn cmp(threshold: f64, a: TextSpan, b: TextSpan) bool {
-                const a_row = @as(i64, @intFromFloat(a.y0 / threshold));
-                const b_row = @as(i64, @intFromFloat(b.y0 / threshold));
+                const a_row = std.math.lossyCast(i64, a.y0 / threshold);
+                const b_row = std.math.lossyCast(i64, b.y0 / threshold);
                 if (a_row != b_row) return a_row > b_row; // Higher Y first (top of page)
                 return a.x0 < b.x0; // Left to right within row
             }
@@ -463,7 +463,7 @@ pub const MarkdownRenderer = struct {
     fn indentLevel(self: *MarkdownRenderer, x: f64) u8 {
         _ = self;
         const indent_unit: f64 = 36; // ~0.5 inch
-        const level = @as(u8, @intFromFloat(@max(0, x / indent_unit)));
+        const level = std.math.lossyCast(u8, x / indent_unit);
         return @min(level, 6);
     }
 
@@ -709,4 +709,29 @@ test "bullet patterns" {
     try std.testing.expect(renderer.isBulletText("- Item"));
     try std.testing.expect(renderer.isBulletText("* Item"));
     try std.testing.expect(!renderer.isBulletText("1. Item"));
+}
+
+test "extreme span geometry does not overflow float-to-int conversions" {
+    // Fuzz inputs: a huge or non-finite x, y or font size made indentLevel
+    // (markdown.zig:455) and analyzeFontSizes (:184) panic in @intFromFloat.
+    const allocator = std.testing.allocator;
+    const inf = std.math.inf(f64);
+    const nan = std.math.nan(f64);
+
+    var renderer = MarkdownRenderer.init(allocator, .{});
+    try std.testing.expectEqual(@as(u8, 6), renderer.indentLevel(inf));
+    try std.testing.expectEqual(@as(u8, 6), renderer.indentLevel(1e300));
+    try std.testing.expectEqual(@as(u8, 0), renderer.indentLevel(-inf));
+    try std.testing.expectEqual(@as(u8, 0), renderer.indentLevel(nan));
+    try std.testing.expectEqual(@as(u8, 2), renderer.indentLevel(72));
+
+    const spans = [_]TextSpan{
+        .{ .x0 = inf, .y0 = 700, .x1 = inf, .y1 = 712, .text = "wide", .font_size = 12 },
+        .{ .x0 = 72, .y0 = 1e300, .x1 = 100, .y1 = inf, .text = "high", .font_size = 1e300 },
+        .{ .x0 = 72, .y0 = -inf, .x1 = 100, .y1 = 0, .text = "low", .font_size = -inf },
+        .{ .x0 = nan, .y0 = nan, .x1 = nan, .y1 = nan, .text = "nan", .font_size = nan },
+    };
+    const result = try renderer.render(&spans, 612);
+    defer allocator.free(result);
+    try std.testing.expect(std.mem.indexOf(u8, result, "wide") != null);
 }
