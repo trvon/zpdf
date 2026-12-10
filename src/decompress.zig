@@ -170,27 +170,9 @@ fn decodeFlateDecodeWithLimit(
     params: ?Object,
     max_size: usize,
 ) ![]u8 {
-    // Use Zig's built-in zlib/flate decompressor
-    var input: std.Io.Reader = .fixed(data);
-    var decompress_buffer: [std.compress.flate.max_window_len]u8 = undefined;
-    var decomp: std.compress.flate.Decompress = .init(&input, .zlib, &decompress_buffer);
-
-    // Pull bounded chunks so a compression bomb cannot allocate beyond the cap.
-    var output: std.ArrayList(u8) = .empty;
+    const inflated = try inflateZlib(allocator, data, max_size);
+    var output: std.ArrayList(u8) = .fromOwnedSlice(inflated);
     errdefer output.deinit(allocator);
-    var chunk: [64 * 1024]u8 = undefined;
-    while (true) {
-        const n = decomp.reader.readSliceShort(&chunk) catch return DecompressError.DecompressFailed;
-        if (output.items.len > max_size or n > max_size - output.items.len) return DecompressError.OutputTooLarge;
-        const new_len = output.items.len + n;
-        // Grow geometrically (an exact reserve per chunk copied the whole
-        // buffer every 64 KiB), but never past the limit.
-        if (new_len > output.capacity) {
-            try output.ensureTotalCapacityPrecise(allocator, @min(max_size, @max(new_len, output.capacity * 2)));
-        }
-        output.appendSliceAssumeCapacity(chunk[0..n]);
-        if (n < chunk.len) break;
-    }
 
     // Apply predictor if specified
     if (params) |p| {
@@ -234,6 +216,117 @@ fn decodeFlateDecodeWithLimit(
     }
 
     return output.toOwnedSlice(allocator);
+}
+
+/// libdeflate (vendor/libdeflate), raw DEFLATE decompressor, built
+/// FREESTANDING by build.zig.
+const libdeflate = struct {
+    const Decompressor = opaque {};
+    const Result = enum(c_int) {
+        success = 0,
+        bad_data = 1,
+        short_output = 2,
+        insufficient_space = 3,
+        _,
+    };
+    const Options = extern struct {
+        sizeof_options: usize = @sizeOf(Options),
+        malloc_func: ?*const fn (usize) callconv(.c) ?*anyopaque,
+        free_func: ?*const fn (?*anyopaque) callconv(.c) void,
+    };
+    extern fn libdeflate_alloc_decompressor_ex(options: *const Options) ?*Decompressor;
+    extern fn libdeflate_free_decompressor(d: ?*Decompressor) void;
+    extern fn libdeflate_deflate_decompress_ex(
+        d: *Decompressor,
+        in: [*]const u8,
+        in_nbytes: usize,
+        out: [*]u8,
+        out_nbytes_avail: usize,
+        actual_in_nbytes_ret: ?*usize,
+        actual_out_nbytes_ret: ?*usize,
+    ) Result;
+};
+
+/// Bytes reserved on inflateZlib's stack for libdeflate's decompressor
+/// (19,728 bytes on 64-bit targets). Keeping it off the caller's
+/// allocator matters for arenas, which cannot reclaim it once the output
+/// buffer has been allocated after it.
+const decompressor_storage_size = 20 * 1024;
+
+/// The stack buffer deflateMalloc hands out, set for the duration of
+/// inflateZlib on this thread and cleared once handed out.
+threadlocal var decompressor_storage: ?[]u8 = null;
+
+/// malloc for libdeflate. It only allocates the decompressor itself.
+fn deflateMalloc(size: usize) callconv(.c) ?*anyopaque {
+    const storage = decompressor_storage orelse return null;
+    if (size > storage.len) return null;
+    decompressor_storage = null;
+    return storage.ptr;
+}
+
+/// The decompressor lives on inflateZlib's stack: nothing to free.
+fn deflateFree(_: ?*anyopaque) callconv(.c) void {}
+
+/// First output buffer for a stream of n compressed bytes; it grows 4x per
+/// retry. Content streams usually inflate 3-8x.
+fn initialInflateCapacity(n: usize, max_size: usize) usize {
+    return @min(max_size, @max(64 * 1024, n *| 8));
+}
+
+/// Inflate a zlib stream (FlateDecode) into a new buffer of at most
+/// max_size bytes, or fail with OutputTooLarge.
+///
+/// Matches what zpdf accepted with std.compress.flate: the header must
+/// name DEFLATE (CM 8) with a window of at most 32 KiB, FCHECK and FDICT
+/// are ignored, and the 4-byte Adler-32 trailer must be present but is not
+/// verified. Truncated or corrupt DEFLATE data fails without partial output.
+fn inflateZlib(allocator: std.mem.Allocator, data: []const u8, max_size: usize) ![]u8 {
+    if (data.len < 2) return DecompressError.DecompressFailed;
+    const cmf = data[0];
+    if (cmf & 0x0F != 8 or cmf >> 4 > 7) return DecompressError.DecompressFailed;
+    const body = data[2..];
+
+    var storage: [decompressor_storage_size]u8 align(@alignOf(usize)) = undefined;
+    const saved_storage = decompressor_storage;
+    decompressor_storage = &storage;
+    defer decompressor_storage = saved_storage;
+    const d = libdeflate.libdeflate_alloc_decompressor_ex(&.{
+        .malloc_func = deflateMalloc,
+        .free_func = deflateFree,
+    }) orelse return error.OutOfMemory;
+    defer libdeflate.libdeflate_free_decompressor(d);
+
+    // libdeflate needs the whole output buffer up front: retry with a
+    // larger one until the stream fits or the limit is reached.
+    var capacity = initialInflateCapacity(body.len, max_size);
+    while (true) {
+        const buf = try allocator.alloc(u8, capacity);
+        var in_used: usize = 0;
+        var out_len: usize = 0;
+        const result = libdeflate.libdeflate_deflate_decompress_ex(d, body.ptr, body.len, buf.ptr, buf.len, &in_used, &out_len);
+        switch (result) {
+            .success => {
+                if (body.len - in_used < 4) {
+                    allocator.free(buf);
+                    return DecompressError.DecompressFailed;
+                }
+                return allocator.realloc(buf, out_len) catch |err| {
+                    allocator.free(buf);
+                    return err;
+                };
+            },
+            .insufficient_space => {
+                allocator.free(buf);
+                if (capacity >= max_size) return DecompressError.OutputTooLarge;
+                capacity = @min(max_size, capacity *| 4);
+            },
+            else => {
+                allocator.free(buf);
+                return DecompressError.DecompressFailed;
+            },
+        }
+    }
 }
 
 /// Apply PNG predictor to decoded data
@@ -786,6 +879,116 @@ test "FlateDecode enforces output limit while streaming" {
         decodeFlateDecodeWithLimit(std.testing.allocator, &compressed, null, 1_000),
     );
 }
+test "FlateDecode keeps the decompressor off the caller's allocator" {
+    // zlib.compress(b"hello hello hello")
+    const hello = [_]u8{ 120, 156, 203, 72, 205, 201, 201, 87, 200, 64, 144, 0, 58, 46, 6, 125 };
+    const flate: Object = .{ .name = "FlateDecode" };
+    // Room for the 64 KiB first output buffer, not for a decompressor too.
+    var backing: [72 * 1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&backing);
+    const out = try decompressStream(fba.allocator(), &hello, flate, null);
+    try std.testing.expectEqualStrings("hello hello hello", out);
+}
+
+test "FlateDecode frees its output buffer when shrinking it fails" {
+    const hello = [_]u8{ 120, 156, 203, 72, 205, 201, 201, 87, 200, 64, 144, 0, 58, 46, 6, 125 };
+    const flate: Object = .{ .name = "FlateDecode" };
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1, .resize_fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, decompressStream(failing.allocator(), &hello, flate, null));
+}
+
+test "FlateDecode accepts and rejects the same zlib framing as std.compress.flate" {
+    // zlib.compress(b"hello hello hello")
+    const hello = [_]u8{ 120, 156, 203, 72, 205, 201, 201, 87, 200, 64, 144, 0, 58, 46, 6, 125 };
+    const a = std.testing.allocator;
+    const flate: Object = .{ .name = "FlateDecode" };
+
+    const Case = struct { name: []const u8, ok: bool, mutate: *const fn ([]u8) []u8 };
+    const cases = [_]Case{
+        .{ .name = "valid", .ok = true, .mutate = struct {
+            fn f(d: []u8) []u8 {
+                return d;
+            }
+        }.f },
+        .{ .name = "bad adler32", .ok = true, .mutate = struct {
+            fn f(d: []u8) []u8 {
+                d[d.len - 1] ^= 0xFF;
+                return d;
+            }
+        }.f },
+        .{ .name = "bad FCHECK", .ok = true, .mutate = struct {
+            fn f(d: []u8) []u8 {
+                d[1] = 0x00;
+                return d;
+            }
+        }.f },
+        .{ .name = "FDICT set", .ok = true, .mutate = struct {
+            fn f(d: []u8) []u8 {
+                d[1] = 0x20;
+                return d;
+            }
+        }.f },
+        .{ .name = "missing adler32", .ok = false, .mutate = struct {
+            fn f(d: []u8) []u8 {
+                return d[0 .. d.len - 4];
+            }
+        }.f },
+        .{ .name = "half adler32", .ok = false, .mutate = struct {
+            fn f(d: []u8) []u8 {
+                return d[0 .. d.len - 2];
+            }
+        }.f },
+        .{ .name = "truncated deflate", .ok = false, .mutate = struct {
+            fn f(d: []u8) []u8 {
+                return d[0 .. d.len - 7];
+            }
+        }.f },
+        .{ .name = "CM not 8", .ok = false, .mutate = struct {
+            fn f(d: []u8) []u8 {
+                d[0] = 0x77;
+                return d;
+            }
+        }.f },
+        .{ .name = "CINFO above 7", .ok = false, .mutate = struct {
+            fn f(d: []u8) []u8 {
+                d[0] = 0x88;
+                return d;
+            }
+        }.f },
+        .{ .name = "header only", .ok = false, .mutate = struct {
+            fn f(d: []u8) []u8 {
+                return d[0..2];
+            }
+        }.f },
+    };
+    for (cases) |case| {
+        var buf: [hello.len]u8 = hello;
+        const input = case.mutate(&buf);
+        if (decompressStream(a, input, flate, null)) |out| {
+            defer a.free(out);
+            if (!case.ok) {
+                std.debug.print("{s}: expected failure\n", .{case.name});
+                return error.TestUnexpectedResult;
+            }
+            try std.testing.expectEqualStrings("hello hello hello", out);
+        } else |err| {
+            if (case.ok) {
+                std.debug.print("{s}: {s}\n", .{ case.name, @errorName(err) });
+                return error.TestUnexpectedResult;
+            }
+            try std.testing.expectEqual(DecompressError.DecompressFailed, err);
+        }
+    }
+
+    // Bytes after the trailer are ignored.
+    var trailing: [hello.len + 3]u8 = undefined;
+    @memcpy(trailing[0..hello.len], &hello);
+    @memcpy(trailing[hello.len..], "\r\nx");
+    const out = try decompressStream(a, &trailing, flate, null);
+    defer a.free(out);
+    try std.testing.expectEqualStrings("hello hello hello", out);
+}
+
 test "flate stops at the output limit without buffering the whole stream" {
     const PeakAllocator = @import("testpdf.zig").PeakAllocator;
     const bomb = @embedFile("testdata/zeros_1mib.zlib"); // 1 MiB of zeros
