@@ -270,6 +270,13 @@ pub fn parseInt(data: []const u8) ?struct { value: i64, consumed: usize } {
 
 pub const ParsedFloat = struct { value: f64, consumed: usize };
 
+/// Exact powers of ten. Every 10^k for k <= 22 is representable in f64,
+/// and equals std.math.pow(f64, 10, k) (checked in the tests below).
+const pow10 = [_]f64{
+    1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
+    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+};
+
 /// Digits that always fit in an i64 accumulator (10^18 < 2^63).
 const max_fast_digits = 18;
 
@@ -320,8 +327,8 @@ pub fn parseFloat(data: []const u8) ?ParsedFloat {
 
     var value: f64 = @floatFromInt(int_part);
     if (frac_digits > 0) {
-        const divisor = std.math.pow(f64, 10.0, @floatFromInt(frac_digits));
-        value += @as(f64, @floatFromInt(frac_part)) / divisor;
+        // frac_digits <= max_fast_digits here, inside the table.
+        value += @as(f64, @floatFromInt(frac_part)) / pow10[frac_digits];
     }
 
     return .{
@@ -385,7 +392,12 @@ noinline fn parseFloatLong(data: []const u8) ?ParsedFloat {
 
     var value: f64 = int_big orelse @floatFromInt(int_part);
     if (frac_digits > 0) {
-        const divisor = std.math.pow(f64, 10.0, @floatFromInt(frac_digits));
+        // Leading zeros keep frac_part small, so frac_digits can pass the
+        // table (0.000...0001); fall back to pow there.
+        const divisor = if (frac_digits < pow10.len)
+            pow10[frac_digits]
+        else
+            std.math.pow(f64, 10.0, @floatFromInt(frac_digits));
         value += @as(f64, @floatFromInt(frac_part)) / divisor;
     }
 
@@ -643,6 +655,138 @@ test "parseFloat keeps 19-digit fractions that fit in i64" {
     const r = parseFloat("0.1234567890123456789").?;
     const expected = @as(f64, @floatFromInt(@as(i64, 1234567890123456789))) / std.math.pow(f64, 10.0, 19.0);
     try std.testing.expectEqual(expected, r.value);
+}
+
+test "pow10 table matches std.math.pow exactly" {
+    for (pow10, 0..) |p, k| {
+        const expected = std.math.pow(f64, 10.0, @floatFromInt(k));
+        try std.testing.expectEqual(@as(u64, @bitCast(expected)), @as(u64, @bitCast(p)));
+    }
+}
+
+/// parseFloat before the power-of-ten table: std.math.pow per number and
+/// checked accumulation on every digit. Reference for the test below.
+fn parseFloatReference(data: []const u8) ?struct { value: f64, consumed: usize } {
+    if (data.len == 0) return null;
+    var i: usize = 0;
+    var negative = false;
+    if (data[0] == '-') {
+        negative = true;
+        i = 1;
+    } else if (data[0] == '+') {
+        i = 1;
+    }
+    var int_part: i64 = 0;
+    var int_big: ?f64 = null;
+    var frac_part: i64 = 0;
+    var frac_digits: u32 = 0;
+    var frac_full = false;
+    var has_int = false;
+    var has_frac = false;
+    while (i < data.len and data[i] >= '0' and data[i] <= '9') : (i += 1) {
+        const digit: f64 = @floatFromInt(data[i] - '0');
+        if (int_big) |big| {
+            int_big = big * 10 + digit;
+        } else if (appendDigit(int_part, data[i])) |next| {
+            int_part = next;
+        } else {
+            int_big = @as(f64, @floatFromInt(int_part)) * 10 + digit;
+        }
+        has_int = true;
+    }
+    if (i < data.len and data[i] == '.') {
+        i += 1;
+        while (i < data.len and data[i] >= '0' and data[i] <= '9') : (i += 1) {
+            if (!frac_full) {
+                if (appendDigit(frac_part, data[i])) |next| {
+                    frac_part = next;
+                    frac_digits += 1;
+                } else {
+                    frac_full = true;
+                }
+            }
+            has_frac = true;
+        }
+    }
+    if (!has_int and !has_frac) return null;
+    var value: f64 = int_big orelse @floatFromInt(int_part);
+    if (frac_digits > 0) {
+        const divisor = std.math.pow(f64, 10.0, @floatFromInt(frac_digits));
+        value += @as(f64, @floatFromInt(frac_part)) / divisor;
+    }
+    return .{ .value = if (negative) -value else value, .consumed = i };
+}
+
+fn expectSameAsReference(input: []const u8) !void {
+    const want = parseFloatReference(input);
+    const got = parseFloat(input);
+    try std.testing.expectEqual(want == null, got == null);
+    if (want) |w| {
+        try std.testing.expectEqual(w.consumed, got.?.consumed);
+        try std.testing.expectEqual(@as(u64, @bitCast(w.value)), @as(u64, @bitCast(got.?.value)));
+    }
+}
+
+test "parseFloat is bit-identical to the pow-based reference" {
+    const fixed = [_][]const u8{
+        "",                     "-",                    "+",                     ".",
+        "-.",                   "0",                    "-0",                    "0.",
+        ".0",                   "1.5",                  "-0.25",                 "+3.",
+        "612",                  "0.1",                  "0.3",                   "123.456",
+        "0.000001",             "99999.99999",          "1.7976931348623157",    "0.1234567890123456789",
+        "922337203685477580.7", "9223372036854775807",  "9223372036854775808",   "123456789012345678",
+        "1234567890123456789",  "0.999999999999999999", "0.9223372036854775807", "0.9223372036854775808",
+        "1e5",                  "12abc",                "3.14.15",               "--1",
+    };
+    for (fixed) |input| try expectSameAsReference(input);
+
+    // Fractions whose leading zeros run past the power-of-ten table
+    // (fuzz input: index out of bounds in parseFloatLong).
+    var zeros: [400]u8 = undefined;
+    @memset(&zeros, '0');
+    for ([_]usize{ 22, 23, 24, 30, 330, 400 }) |n| {
+        var buf: [512]u8 = undefined;
+        try expectSameAsReference(try std.fmt.bufPrint(&buf, "0.{s}1 ", .{zeros[0..n]}));
+        try expectSameAsReference(try std.fmt.bufPrint(&buf, "-12345678901234567890.{s}7", .{zeros[0..n]}));
+        try expectSameAsReference(try std.fmt.bufPrint(&buf, ".{s}", .{zeros[0..n]}));
+    }
+
+    // Random numbers shaped like content-stream operands: sign, 0-24 integer
+    // digits, optional point, 0-24 fractional digits, then a delimiter.
+    var prng = std.Random.DefaultPrng.init(0x7a706466);
+    const random = prng.random();
+    var buf: [64]u8 = undefined;
+    for (0..200_000) |_| {
+        var n: usize = 0;
+        switch (random.uintLessThan(u8, 3)) {
+            0 => {},
+            1 => {
+                buf[n] = '-';
+                n += 1;
+            },
+            else => {
+                buf[n] = '+';
+                n += 1;
+            },
+        }
+        const int_len = if (random.boolean()) random.uintLessThan(usize, 4) else random.uintLessThan(usize, 25);
+        for (0..int_len) |_| {
+            buf[n] = '0' + random.uintLessThan(u8, 10);
+            n += 1;
+        }
+        if (random.uintLessThan(u8, 4) != 0) {
+            buf[n] = '.';
+            n += 1;
+            const frac_len = if (random.boolean()) random.uintLessThan(usize, 7) else random.uintLessThan(usize, 25);
+            for (0..frac_len) |_| {
+                buf[n] = '0' + random.uintLessThan(u8, 10);
+                n += 1;
+            }
+        }
+        buf[n] = ' ';
+        n += 1;
+        try expectSameAsReference(buf[0..n]);
+    }
 }
 
 test "findStringEnd" {
