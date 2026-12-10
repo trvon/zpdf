@@ -1135,3 +1135,48 @@ test "page decompress limit applies to the bounds path" {
     defer zpdf.Document.freeTextSpans(allocator, none);
     try std.testing.expectEqual(@as(usize, 0), none.len);
 }
+
+/// Run every page extraction path over a one-page PDF built from `content`.
+/// Fuzz regressions: these must return (any result) without a panic.
+fn extractAllModes(content: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const pdf_data = try testpdf.generateContentPdf(allocator, content);
+    defer allocator.free(pdf_data);
+
+    const doc = try zpdf.Document.openFromMemory(allocator, pdf_data, zpdf.ErrorConfig.permissive());
+    defer doc.close();
+
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(allocator);
+    doc.extractText(0, compat.arrayListWriter(&output, allocator)) catch {};
+
+    if (doc.extractTextWithBounds(0, allocator)) |spans| {
+        zpdf.Document.freeTextSpans(allocator, spans);
+    } else |_| {}
+    if (doc.extractTextStructured(0, allocator)) |text| allocator.free(text) else |_| {}
+    if (doc.extractMarkdown(0, allocator)) |md| allocator.free(md) else |_| {}
+    if (doc.getPageImages(0, allocator)) |images| {
+        zpdf.Document.freeImages(allocator, images);
+    } else |_| {}
+}
+
+test "text operators with non-number operands do not crash" {
+    // Fuzz inputs: Tm/Td/TD/Tf/cm read operands as numbers while the lexer
+    // had produced a name, string, hex string or array (root.zig:2150, :2161).
+    try extractAllModes("BT /F1 /F1 Tf /a (b) Td (x) Tj ET");
+    try extractAllModes("BT /F1 12 Tf 1 0 0 1 /x (y) Tm (x) Tj ET");
+    try extractAllModes("BT /F1 12 Tf 1 0 0 1 <41> [1] Tm (x) Tj ET");
+    try extractAllModes("BT /F1 12 Tf [1] <41> TD (x) Tj ET");
+    try extractAllModes("/a /b (c) <44> [1] /f cm");
+}
+
+test "huge font size and position do not crash any extraction mode" {
+    const allocator = std.testing.allocator;
+    // A 400-digit number parses to +inf.
+    var huge: [400]u8 = undefined;
+    @memset(&huge, '9');
+
+    const content = try std.fmt.allocPrint(allocator, "BT /F1 {s} Tf {s} -{s} Td (x) Tj ET", .{ &huge, &huge, &huge });
+    defer allocator.free(content);
+    try extractAllModes(content);
+}
