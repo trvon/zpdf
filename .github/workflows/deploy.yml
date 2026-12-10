@@ -16,6 +16,8 @@ concurrency:
 
 jobs:
   build:
+    # Forks have no Pages site; deploy-pages fails with 404 there.
+    if: ${{ !github.event.repository.fork }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
