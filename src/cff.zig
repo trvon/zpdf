@@ -41,6 +41,7 @@ pub const CffParser = struct {
             .data = data,
             .allocator = allocator,
         };
+        errdefer parser.deinit();
         try parser.parse();
         return parser;
     }
@@ -101,19 +102,20 @@ pub const CffParser = struct {
         var p = DictParser{ .data = data };
         while (try p.next()) |op| {
             switch (op.operator) {
+                // Offsets and sizes are untrusted; negative values are ignored.
                 15 => { // Charset
-                    if (op.operands.len > 0) self.charset_offset = @intCast(op.operands[0]);
+                    if (op.operands.len > 0) self.charset_offset = std.math.cast(usize, op.operands[0]) orelse 0;
                 },
                 16 => { // Encoding
-                    if (op.operands.len > 0) self.encoding_offset = @intCast(op.operands[0]);
+                    if (op.operands.len > 0) self.encoding_offset = std.math.cast(usize, op.operands[0]) orelse 0;
                 },
                 17 => { // CharStrings
-                    if (op.operands.len > 0) self.charstrings_offset = @intCast(op.operands[0]);
+                    if (op.operands.len > 0) self.charstrings_offset = std.math.cast(usize, op.operands[0]) orelse 0;
                 },
                 18 => { // Private
                     if (op.operands.len >= 2) {
-                        self.private_dict_size = @intCast(op.operands[0]);
-                        self.private_dict_offset = @intCast(op.operands[1]);
+                        self.private_dict_size = std.math.cast(usize, op.operands[0]) orelse 0;
+                        self.private_dict_offset = std.math.cast(usize, op.operands[1]) orelse 0;
                     }
                 },
                 // We ignore other operators for now
@@ -155,10 +157,10 @@ pub const CffParser = struct {
             1 => { // Format 1
                 while (gid < num_glyphs and cursor.remaining() >= 3) {
                     const first_sid = cursor.readCard16();
-                    const n_left = cursor.readCard8();
+                    const n_left: usize = cursor.readCard8();
                     for (0..(n_left + 1)) |i| {
                         if (gid + i < num_glyphs) {
-                            self.charsets[gid + i] = first_sid + @as(u16, @intCast(i));
+                            self.charsets[gid + i] = first_sid +% @as(u16, @truncate(i));
                         }
                     }
                     gid += n_left + 1;
@@ -167,10 +169,10 @@ pub const CffParser = struct {
             2 => { // Format 2
                 while (gid < num_glyphs and cursor.remaining() >= 4) {
                     const first_sid = cursor.readCard16();
-                    const n_left = cursor.readCard16();
+                    const n_left: usize = cursor.readCard16();
                     for (0..(n_left + 1)) |i| {
                         if (gid + i < num_glyphs) {
-                            self.charsets[gid + i] = first_sid + @as(u16, @intCast(i));
+                            self.charsets[gid + i] = first_sid +% @as(u16, @truncate(i));
                         }
                     }
                     gid += n_left + 1;
@@ -251,16 +253,20 @@ const Index = struct {
 
         if (cursor.remaining() < 1) return CffError.TruncatedData;
         const off_size = cursor.readCard8();
+        if (off_size < 1 or off_size > 4) return CffError.InvalidIndex;
 
         const offsets_offset = cursor.pos;
-        // Skip offsets array: (count + 1) * off_size
-        const offsets_len = (count + 1) * @as(usize, off_size);
+        // Skip offsets array: (count + 1) * off_size. Widen before the
+        // arithmetic; count is u16 and off_size u8.
+        const offsets_len = (@as(usize, count) + 1) * off_size;
         if (cursor.remaining() < offsets_len) return CffError.TruncatedData;
 
         // Read last offset to skip data
         // We need to peek at the last offset to know data size
-        var temp_cursor = Cursor{ .data = cursor.data, .pos = offsets_offset + (count * off_size) };
-        const data_size = temp_cursor.readOffSize(off_size) - 1; // Offsets are 1-based usually relative to data start
+        var temp_cursor = Cursor{ .data = cursor.data, .pos = offsets_offset + @as(usize, count) * off_size };
+        const last_offset = temp_cursor.readOffSize(off_size);
+        if (last_offset == 0) return CffError.InvalidIndex; // offsets are 1-based
+        const data_size = last_offset - 1;
 
         cursor.pos += offsets_len;
         const data_offset = cursor.pos;
@@ -428,7 +434,7 @@ const DictParser = struct {
             }
             const f = std.fmt.parseFloat(f64, buf[0..buf_len]) catch 0.0;
             if (std.math.isNan(f) or std.math.isInf(f)) return 0;
-            return @intFromFloat(@round(f));
+            return std.math.lossyCast(i32, @round(f));
         }
         return 0;
     }
@@ -481,4 +487,112 @@ test "CFF ISOAdobe charset is identity mapping" {
     try std.testing.expectEqualStrings(".notdef", parser.getGlyphName(0).?);
     // GID 1 → SID 1 → "space"
     try std.testing.expectEqualStrings("space", parser.getGlyphName(1).?);
+}
+
+/// Build a CFF with one font: header, Name INDEX "A", a Top DICT INDEX
+/// holding `top_dict`, empty String and Global Subr INDEXes, then `tail`.
+/// Top DICT offsets into `tail` start at cffTailOffset(top_dict.len).
+fn buildTestCff(allocator: Allocator, top_dict: []const u8, tail: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, &.{ 1, 0, 4, 1 }); // header
+    try out.appendSlice(allocator, &.{ 0, 1, 1, 1, 2, 'A' }); // Name INDEX
+    try out.appendSlice(allocator, &.{ 0, 1, 1, 1, @intCast(top_dict.len + 1) }); // Top DICT INDEX
+    try out.appendSlice(allocator, top_dict);
+    try out.appendSlice(allocator, &.{ 0, 0, 0, 0 }); // String, Global Subr INDEX
+    try out.appendSlice(allocator, tail);
+    return out.toOwnedSlice(allocator);
+}
+
+fn cffTailOffset(top_dict_len: usize) usize {
+    return 4 + 6 + 5 + top_dict_len + 4;
+}
+
+test "CFF INDEX with 65535 entries does not overflow the offset size" {
+    // Fuzz input (cff.zig:257): (count + 1) * off_size was computed in u16.
+    const data = [_]u8{ 1, 0, 4, 1, 0xFF, 0xFF, 0x01 };
+    try std.testing.expectError(CffError.TruncatedData, CffParser.init(std.testing.allocator, &data));
+}
+
+test "CFF INDEX last-offset position does not overflow" {
+    // Fuzz input (cff.zig:263): count * off_size was computed in u16.
+    const allocator = std.testing.allocator;
+    const count: usize = 0x8000;
+    const data = try allocator.alloc(u8, 4 + 3 + (count + 1) * 2 + 1);
+    defer allocator.free(data);
+    @memset(data, 0);
+    @memcpy(data[0..7], &[_]u8{ 1, 0, 4, 1, 0x80, 0x00, 2 });
+    // Last offset 0 is invalid (offsets are 1-based).
+    try std.testing.expectError(CffError.InvalidIndex, CffParser.init(allocator, data));
+    // Off sizes outside 1..4 are invalid.
+    data[6] = 9;
+    try std.testing.expectError(CffError.InvalidIndex, CffParser.init(allocator, data));
+}
+
+test "CFF Top DICT ignores negative offsets" {
+    // Fuzz input (cff.zig:105, :116): -1 (byte 138) as charset, CharStrings and
+    // Private offsets was @intCast to usize.
+    const allocator = std.testing.allocator;
+    const data = try buildTestCff(allocator, &.{ 138, 15, 138, 17, 138, 138, 18 }, &.{});
+    defer allocator.free(data);
+    var parser = try CffParser.init(allocator, data);
+    defer parser.deinit();
+    try std.testing.expectEqual(@as(usize, 0), parser.charset_offset);
+    try std.testing.expectEqual(@as(usize, 0), parser.charstrings_offset);
+    try std.testing.expectEqual(@as(usize, 0), parser.private_dict_size);
+}
+
+test "CFF real operand beyond i32 saturates" {
+    // 1E20: nibbles 1, B('E'), 2, 0, F(end)
+    var p = DictParser{ .data = &[_]u8{ 0x1E, 0x1B, 0x20, 0xFF }, .pos = 0 };
+    try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), try p.readNumber());
+}
+
+/// CFF with `charset` bytes followed by a CharStrings INDEX of 300 empty glyphs.
+fn buildCharsetTestCff(allocator: Allocator, charset: []const u8) ![]u8 {
+    // Top DICT: <charset offset> 15 <CharStrings offset> 17, as longints (29).
+    const tail_off = cffTailOffset(12);
+    var dict: [12]u8 = undefined;
+    dict[0] = 29;
+    std.mem.writeInt(i32, dict[1..5], @intCast(tail_off), .big);
+    dict[5] = 15;
+    dict[6] = 29;
+    std.mem.writeInt(i32, dict[7..11], @intCast(tail_off + charset.len), .big);
+    dict[11] = 17;
+
+    var tail: std.ArrayList(u8) = .empty;
+    defer tail.deinit(allocator);
+    try tail.appendSlice(allocator, charset);
+    const glyphs: u16 = 300;
+    try tail.appendSlice(allocator, &.{ @intCast(glyphs >> 8), @truncate(glyphs), 1 });
+    try tail.appendNTimes(allocator, 1, glyphs + 1);
+    return buildTestCff(allocator, &dict, tail.items);
+}
+
+test "CFF charset ranges wrap instead of overflowing" {
+    // Format 1: first SID 0xFFFF with n_left 255 overflowed u16 (SID) and u8
+    // (n_left + 1). Format 2: n_left 0xFFFF overflowed u16.
+    const allocator = std.testing.allocator;
+
+    const f1 = try buildCharsetTestCff(allocator, &.{ 1, 0xFF, 0xFF, 0xFF });
+    defer allocator.free(f1);
+    var p1 = try CffParser.init(allocator, f1);
+    defer p1.deinit();
+    try std.testing.expectEqual(@as(usize, 300), p1.charsets.len);
+    try std.testing.expectEqual(@as(u16, 0xFFFF), p1.charsets[1]);
+    try std.testing.expectEqual(@as(u16, 0), p1.charsets[2]);
+
+    const f2 = try buildCharsetTestCff(allocator, &.{ 2, 0x00, 0x05, 0xFF, 0xFF });
+    defer allocator.free(f2);
+    var p2 = try CffParser.init(allocator, f2);
+    defer p2.deinit();
+    try std.testing.expectEqual(@as(u16, 5), p2.charsets[1]);
+    try std.testing.expectEqual(@as(u16, 303), p2.charsets[299]);
+}
+
+test "CFF unsupported charset format does not leak" {
+    const allocator = std.testing.allocator;
+    const data = try buildCharsetTestCff(allocator, &.{ 7, 0, 0, 0 });
+    defer allocator.free(data);
+    try std.testing.expectError(CffError.UnsupportedFeature, CffParser.init(allocator, data));
 }
