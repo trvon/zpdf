@@ -268,10 +268,16 @@ fn deflateMalloc(size: usize) callconv(.c) ?*anyopaque {
 /// The decompressor lives on inflateZlib's stack: nothing to free.
 fn deflateFree(_: ?*anyopaque) callconv(.c) void {}
 
+/// Largest first output buffer. The input size says little about the
+/// output (trailing bytes after the stream are ignored), so a large body
+/// must not reserve the whole limit before decoding: past this, retries
+/// grow the buffer with actual need.
+const max_initial_inflate_capacity = 4 * 1024 * 1024;
+
 /// First output buffer for a stream of n compressed bytes; it grows 4x per
 /// retry. Content streams usually inflate 3-8x.
 fn initialInflateCapacity(n: usize, max_size: usize) usize {
-    return @min(max_size, @max(64 * 1024, n *| 8));
+    return @min(max_size, std.math.clamp(n *| 8, 64 * 1024, max_initial_inflate_capacity));
 }
 
 /// Inflate a zlib stream (FlateDecode) into a new buffer of at most
@@ -895,6 +901,23 @@ test "FlateDecode frees its output buffer when shrinking it fails" {
     const flate: Object = .{ .name = "FlateDecode" };
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1, .resize_fail_index = 0 });
     try std.testing.expectError(error.OutOfMemory, decompressStream(failing.allocator(), &hello, flate, null));
+}
+
+test "FlateDecode does not size its first buffer from a large input" {
+    // zlib.compress(b"hello hello hello") followed by 33 MiB of trailing
+    // zeros: 8x the input used to request the whole 256 MiB limit up front.
+    const hello = [_]u8{ 120, 156, 203, 72, 205, 201, 201, 87, 200, 64, 144, 0, 58, 46, 6, 125 };
+    const input = try std.testing.allocator.alloc(u8, hello.len + 33 * 1024 * 1024);
+    defer std.testing.allocator.free(input);
+    @memcpy(input[0..hello.len], &hello);
+    @memset(input[hello.len..], 0);
+
+    const backing = try std.testing.allocator.alloc(u8, 8 * 1024 * 1024);
+    defer std.testing.allocator.free(backing);
+    var fba = std.heap.FixedBufferAllocator.init(backing);
+    const flate: Object = .{ .name = "FlateDecode" };
+    const out = try decompressStreamLimited(fba.allocator(), input, flate, null, MAX_DECOMPRESSED_SIZE);
+    try std.testing.expectEqualStrings("hello hello hello", out);
 }
 
 test "FlateDecode accepts and rejects the same zlib framing as std.compress.flate" {
