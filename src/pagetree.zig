@@ -106,11 +106,14 @@ fn resolveCompressedObject(
     const n = stream.dict.getInt("N") orelse return Object{ .null = {} };
     const first = stream.dict.getInt("First") orelse return Object{ .null = {} };
 
-    if (n <= 0 or first < 0) return Object{ .null = {} };
+    if (n <= 0) return Object{ .null = {} };
+    // Offsets index the decoded stream: anything beyond usize (32-bit
+    // targets) makes the object stream invalid.
+    const obj_offset = std.math.cast(usize, first) orelse return Object{ .null = {} };
 
     // Parse offset pairs from header
     var header_parser = parser.Parser.init(allocator, decoded);
-    var offsets: std.ArrayList(struct { num: u32, offset: u64 }) = .empty;
+    var offsets: std.ArrayList(struct { num: u32, offset: usize }) = .empty;
     defer offsets.deinit(allocator);
 
     var i: i64 = 0;
@@ -122,8 +125,8 @@ fn resolveCompressedObject(
         };
 
         const offset_obj = header_parser.parseObject() catch break;
-        const offset: u64 = switch (offset_obj) {
-            .integer => |int| std.math.cast(u64, int) orelse break,
+        const offset: usize = switch (offset_obj) {
+            .integer => |int| std.math.cast(usize, int) orelse break,
             else => break,
         };
 
@@ -133,12 +136,10 @@ fn resolveCompressedObject(
     // Find our object
     if (index >= offsets.items.len) return Object{ .null = {} };
 
-    const obj_offset: usize = @intCast(first);
-    const rel_offset = offsets.items[index].offset;
+    const start = std.math.add(usize, obj_offset, offsets.items[index].offset) catch return Object{ .null = {} };
+    if (start >= decoded.len) return Object{ .null = {} };
 
-    if (obj_offset + rel_offset >= decoded.len) return Object{ .null = {} };
-
-    var obj_parser = parser.Parser.initAt(allocator, decoded, obj_offset + @as(usize, @intCast(rel_offset)));
+    var obj_parser = parser.Parser.initAt(allocator, decoded, start);
     const result = obj_parser.parseObject() catch return Object{ .null = {} };
 
     try resolved_cache.put(offsets.items[index].num, result);
@@ -412,4 +413,40 @@ test "extractBox" {
     try std.testing.expectApproxEqRel(@as(f64, 612), box.?[2], 0.001);
 
     _ = allocator;
+}
+
+test "object stream offsets beyond usize resolve to null" {
+    // /First and the header offsets were @intCast to usize, which panics
+    // on 32-bit targets (wasm32) for values above maxInt(u32).
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const Case = struct { first: []const u8, header: []const u8 };
+    const cases = [_]Case{
+        .{ .first = "4", .header = "7 0" }, // control: resolves to (x)
+        .{ .first = "8589934592", .header = "7 0" },
+        .{ .first = "0", .header = "7 8589934592" },
+        .{ .first = "9223372036854775807", .header = "7 9223372036854775807" },
+    };
+    for (cases) |case| {
+        const body = try std.fmt.allocPrint(allocator, "{s} (x)", .{case.header});
+        const data = try std.fmt.allocPrint(
+            allocator,
+            "1 0 obj\n<< /Type /ObjStm /N 1 /First {s} /Length {d} >>\nstream\n{s}\nendstream\nendobj\n",
+            .{ case.first, body.len, body },
+        );
+        var xref = XRefTable.init(allocator);
+        defer xref.deinit();
+        try xref.entries.put(1, .{ .offset = 0, .gen_or_index = 0, .entry_type = .in_use });
+        try xref.entries.put(7, .{ .offset = 1, .gen_or_index = 0, .entry_type = .compressed });
+        var cache = std.AutoHashMap(u32, Object).init(allocator);
+        defer cache.deinit();
+        const obj = try resolveRef(allocator, data, &xref, .{ .num = 7, .gen = 0 }, &cache);
+        if (std.mem.eql(u8, case.first, "4")) {
+            try std.testing.expectEqualStrings("x", obj.string);
+        } else {
+            try std.testing.expect(obj == .null);
+        }
+    }
 }
