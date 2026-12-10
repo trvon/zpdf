@@ -154,7 +154,7 @@ pub const MarkdownRenderer = struct {
 
         // Convert to semantic elements
         const elements = try self.spansToElements(layout_result.spans);
-        defer self.allocator.free(elements);
+        defer self.freeElements(elements);
 
         // Render elements to Markdown
         return self.renderElements(elements);
@@ -167,7 +167,7 @@ pub const MarkdownRenderer = struct {
         self.analyzeFontSizes(layout_result.spans);
 
         const elements = try self.spansToElements(layout_result.spans);
-        defer self.allocator.free(elements);
+        defer self.freeElements(elements);
 
         return self.renderElements(elements);
     }
@@ -207,10 +207,21 @@ pub const MarkdownRenderer = struct {
         self.body_font_size = @as(f64, @floatFromInt(body_size_key)) / 10.0;
     }
 
-    /// Convert spans to semantic elements
+    /// Free elements returned by spansToElements, including their text.
+    fn freeElements(self: *MarkdownRenderer, elements: []const TextElement) void {
+        // Line breaks carry a static "" (free of a zero-length slice is a no-op).
+        for (elements) |elem| self.allocator.free(elem.text);
+        self.allocator.free(elements);
+    }
+
+    /// Convert spans to semantic elements. Each element's text is owned by
+    /// the caller; release with freeElements.
     fn spansToElements(self: *MarkdownRenderer, spans: []const TextSpan) ![]TextElement {
         var elements: std.ArrayList(TextElement) = .empty;
-        errdefer elements.deinit(self.allocator);
+        errdefer {
+            for (elements.items) |elem| self.allocator.free(elem.text);
+            elements.deinit(self.allocator);
+        }
 
         if (spans.len == 0) return elements.toOwnedSlice(self.allocator);
 

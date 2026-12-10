@@ -156,6 +156,26 @@ pub fn build(b: *std.Build) void {
 
     const run_encoding_unit_tests = b.addRunArtifact(encoding_unit_tests);
 
+    const markdown_unit_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/markdown.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+
+    const run_markdown_unit_tests = b.addRunArtifact(markdown_unit_tests);
+
+    const cff_unit_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cff.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+
+    const run_cff_unit_tests = b.addRunArtifact(cff_unit_tests);
+
     const compat_unit_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/compat.zig"),
@@ -213,6 +233,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_parser_unit_tests.step);
     test_step.dependOn(&run_xref_unit_tests.step);
     test_step.dependOn(&run_encoding_unit_tests.step);
+    test_step.dependOn(&run_markdown_unit_tests.step);
+    test_step.dependOn(&run_cff_unit_tests.step);
     test_step.dependOn(&run_compat_unit_tests.step);
     test_step.dependOn(&run_interpreter_unit_tests.step);
     test_step.dependOn(&run_testpdf_unit_tests.step);
