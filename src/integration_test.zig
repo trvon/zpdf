@@ -1180,3 +1180,48 @@ test "huge font size and position do not crash any extraction mode" {
     defer allocator.free(content);
     try extractAllModes(content);
 }
+
+test "object stream entries past u32 resolve to null" {
+    // Fuzz input (pagetree.zig:120): an object stream header pair with an
+    // object number above maxInt(u32) was @intCast to u32. An xref type 2
+    // entry naming an object stream past u32 had the same cast.
+    const pagetree = @import("pagetree.zig");
+    const xref = @import("xref.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const content = "4294967296 0 (x)";
+    const data = std.fmt.comptimePrint(
+        "1 0 obj\n<< /Type /ObjStm /N 1 /First 13 /Length {d} >>\nstream\n{s}\nendstream\nendobj\n",
+        .{ content.len, content },
+    );
+
+    var table = xref.XRefTable.init(allocator);
+    try table.entries.put(1, .{ .offset = 0, .gen_or_index = 0, .entry_type = .in_use });
+    try table.entries.put(2, .{ .offset = 1, .gen_or_index = 0, .entry_type = .compressed });
+    try table.entries.put(3, .{ .offset = 1 << 40, .gen_or_index = 0, .entry_type = .compressed });
+    var cache = std.AutoHashMap(u32, zpdf.Object).init(allocator);
+
+    const in_stream = try pagetree.resolveRef(allocator, data, &table, .{ .num = 2, .gen = 0 }, &cache);
+    try std.testing.expect(in_stream == .null);
+    const far_stream = try pagetree.resolveRef(allocator, data, &table, .{ .num = 3, .gen = 0 }, &cache);
+    try std.testing.expect(far_stream == .null);
+}
+
+test "page labels with negative /Nums keys or /St do not crash" {
+    const allocator = std.testing.allocator;
+    const pdf_data = try testpdf.generatePageLabelPdf(allocator);
+    defer allocator.free(pdf_data);
+    // Same length, so the xref offsets stay valid.
+    const from = "[0 << /S /r >> 2 << /S /D >>]";
+    const to = "[-1<< /S /r >> 2 << /St -9>>]";
+    const at = std.mem.indexOf(u8, pdf_data, from).?;
+    @memcpy(pdf_data[at..][0..to.len], to);
+
+    const doc = try zpdf.Document.openFromMemory(allocator, pdf_data, zpdf.ErrorConfig.permissive());
+    defer doc.close();
+    for (0..3) |page| {
+        if (doc.getPageLabel(allocator, page)) |label| allocator.free(label);
+    }
+}

@@ -1114,7 +1114,7 @@ pub const Document = struct {
         var i: usize = 0;
         while (i + 1 < nums_arr.len) : (i += 2) {
             const start = switch (nums_arr[i]) {
-                .integer => |n| @as(usize, @intCast(n)),
+                .integer => |n| std.math.cast(usize, n) orelse continue,
                 else => continue,
             };
             if (start > page_idx) break;
@@ -1138,8 +1138,8 @@ pub const Document = struct {
         const label_dict = best_label_dict orelse return null;
 
         // /St (start value, default 1), /S (style), /P (prefix)
-        const st: usize = if (label_dict.getInt("St")) |v| @intCast(v) else 1;
-        const page_number = st + (page_idx - range_start);
+        const st: usize = if (label_dict.getInt("St")) |v| std.math.cast(usize, v) orelse 1 else 1;
+        const page_number = std.math.add(usize, st, page_idx - range_start) catch return null;
         const style = label_dict.getName("S");
         const prefix = label_dict.getString("P");
 

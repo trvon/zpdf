@@ -77,7 +77,7 @@ fn resolveCompressedObject(
     entry: xref_mod.XRefEntry,
     resolved_cache: *std.AutoHashMap(u32, Object),
 ) !Object {
-    const objstm_num: u32 = @intCast(entry.offset);
+    const objstm_num = std.math.cast(u32, entry.offset) orelse return Object{ .null = {} };
     const index = entry.gen_or_index;
 
     // Get the object stream
@@ -117,13 +117,13 @@ fn resolveCompressedObject(
     while (i < n) : (i += 1) {
         const obj = header_parser.parseObject() catch break;
         const num: u32 = switch (obj) {
-            .integer => |int| @intCast(int),
+            .integer => |int| std.math.cast(u32, int) orelse break,
             else => break,
         };
 
         const offset_obj = header_parser.parseObject() catch break;
         const offset: u64 = switch (offset_obj) {
-            .integer => |int| @intCast(int),
+            .integer => |int| std.math.cast(u64, int) orelse break,
             else => break,
         };
 
