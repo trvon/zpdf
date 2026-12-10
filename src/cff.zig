@@ -632,10 +632,15 @@ test "CFF Top DICT parsing is safe on concurrent threads" {
         }
     };
     var mismatches: [thread_count]usize = @splat(0);
-    var threads: [thread_count]std.Thread = undefined;
-    for (0..thread_count) |t| {
-        threads[t] = try std.Thread.spawn(.{}, Worker.run, .{ fonts[t], 1000 + t * 7, &mismatches[t] });
+    {
+        // Join every worker started, also when a later spawn fails: they
+        // use this test's stack.
+        var threads: [thread_count]std.Thread = undefined;
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        while (started < thread_count) : (started += 1) {
+            threads[started] = try std.Thread.spawn(.{}, Worker.run, .{ fonts[started], 1000 + started * 7, &mismatches[started] });
+        }
     }
-    for (threads) |thread| thread.join();
     for (mismatches) |m| try std.testing.expectEqual(@as(usize, 0), m);
 }
