@@ -261,19 +261,22 @@ const Index = struct {
         const offsets_len = (@as(usize, count) + 1) * off_size;
         if (cursor.remaining() < offsets_len) return CffError.TruncatedData;
 
-        // Read last offset to skip data
-        // We need to peek at the last offset to know data size
-        var temp_cursor = Cursor{ .data = cursor.data, .pos = offsets_offset + @as(usize, count) * off_size };
-        const last_offset = temp_cursor.readOffSize(off_size);
-        if (last_offset == 0) return CffError.InvalidIndex; // offsets are 1-based
+        // Offsets are relative to the byte preceding the data array, so they
+        // are 1-based, and they must not decrease. The last one ends the data,
+        // which must lie within the input. getData relies on all three.
+        var offsets_cursor = Cursor{ .data = cursor.data, .pos = offsets_offset };
+        var last_offset = offsets_cursor.readOffSize(off_size);
+        if (last_offset == 0) return CffError.InvalidIndex;
+        for (0..count) |_| {
+            const offset = offsets_cursor.readOffSize(off_size);
+            if (offset < last_offset) return CffError.InvalidIndex;
+            last_offset = offset;
+        }
         const data_size = last_offset - 1;
 
         cursor.pos += offsets_len;
         const data_offset = cursor.pos;
-
-        // Skip data
-        // Note: The offsets in the index are relative to the byte preceding the data array
-        // (i.e., the first offset is always 1). So total data length is last_offset - 1.
+        if (data_size > cursor.remaining()) return CffError.TruncatedData;
         cursor.pos += data_size;
 
         return Index{
@@ -527,6 +530,27 @@ test "CFF INDEX last-offset position does not overflow" {
     // Off sizes outside 1..4 are invalid.
     data[6] = 9;
     try std.testing.expectError(CffError.InvalidIndex, CffParser.init(allocator, data));
+}
+
+test "CFF INDEX rejects zero, decreasing and out-of-range offsets" {
+    const allocator = std.testing.allocator;
+    // Name INDEX of two entries with 1-byte offsets, then empty Top DICT,
+    // String and Global Subr INDEXes.
+    const bad_offsets = [_][3]u8{
+        .{ 0, 1, 3 }, // first offset 0: getData computed data_offset + 0 - 1
+        .{ 1, 4, 3 }, // decreasing
+    };
+    for (bad_offsets) |offsets| {
+        const data = [_]u8{ 1, 0, 4, 1, 0, 2, 1 } ++ offsets ++ [_]u8{ 'A', 'B', 0, 0, 0, 0, 0, 0 };
+        try std.testing.expectError(CffError.InvalidIndex, CffParser.init(allocator, &data));
+    }
+
+    // A CharStrings INDEX (the last one parsed) whose data runs past the
+    // input: offsets 1 and 9, but only two data bytes.
+    const top_dict = [_]u8{ 139 + @as(u8, @intCast(cffTailOffset(2))), 17 };
+    const data = try buildTestCff(allocator, &top_dict, &.{ 0, 1, 1, 1, 9, 'A', 'B' });
+    defer allocator.free(data);
+    try std.testing.expectError(CffError.TruncatedData, CffParser.init(allocator, data));
 }
 
 test "CFF Top DICT ignores negative offsets" {
