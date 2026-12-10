@@ -380,7 +380,8 @@ pub const FontEncoding = struct {
         }
         // Binary search through sorted ranges (for bfrange entries)
         if (self.binarySearchRange(code)) |range| {
-            return range.dst_start + (code - range.src_start);
+            // Untrusted ranges can map past maxInt(u32): no mapping then.
+            return std.math.add(u32, range.dst_start, code - range.src_start) catch null;
         }
         return null;
     }
@@ -1594,6 +1595,13 @@ test "ToUnicode bfrange array ending at 0xFFFFFFFF does not overflow" {
     var enc = try parseTestCMap("beginbfrange\n<FFFFFFFE> <FFFFFFFF> [<41> <42> <43>]\nendbfrange\n");
     defer enc.deinit();
     try std.testing.expectEqual(@as(u32, 0x42), enc.cmap_hash.get(0xFFFFFFFF).?);
+}
+
+test "ToUnicode bfrange destination past maxInt(u32) does not overflow" {
+    var enc = try parseTestCMap("beginbfrange\n<01> <02> <FFFFFFFF>\nendbfrange\n");
+    defer enc.deinit();
+    try std.testing.expectEqual(@as(?u32, 0xFFFFFFFF), enc.lookupCMap(0x01));
+    try std.testing.expectEqual(@as(?u32, null), enc.lookupCMap(0x02));
 }
 
 test "getNumberU32 rejects values outside u32" {

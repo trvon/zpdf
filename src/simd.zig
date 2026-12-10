@@ -256,16 +256,21 @@ pub fn parseInt(data: []const u8) ?struct { value: i64, consumed: usize } {
     if (i >= data.len or data[i] < '0' or data[i] > '9') return null;
 
     var value: i64 = 0;
+    var overflow = false;
 
-    // Saturate on long digit runs; the input is untrusted.
+    // Saturate on long digit runs; the input is untrusted. Overflow
+    // saturates to the bound of the number's sign, so -9223372036854775808
+    // and below give minInt(i64).
     while (i < data.len and data[i] >= '0' and data[i] <= '9') : (i += 1) {
-        value = appendDigit(value, data[i]) orelse std.math.maxInt(i64);
+        if (!overflow) {
+            if (appendDigit(value, data[i])) |next| value = next else overflow = true;
+        }
     }
 
-    return .{
-        .value = if (negative) -value else value,
-        .consumed = i,
-    };
+    const result: i64 = if (overflow)
+        (if (negative) std.math.minInt(i64) else std.math.maxInt(i64))
+    else if (negative) -value else value;
+    return .{ .value = result, .consumed = i };
 }
 
 pub const ParsedFloat = struct { value: f64, consumed: usize };
@@ -621,6 +626,26 @@ test "parseInt saturates on long digit runs" {
     const r = parseInt("99999999999999999999999").?;
     try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), r.value);
     try std.testing.expectEqual(@as(usize, 23), r.consumed);
+}
+
+test "parseInt saturates negative numbers to minInt(i64)" {
+    try std.testing.expectEqual(@as(i64, std.math.minInt(i64)), parseInt("-9223372036854775808").?.value);
+    try std.testing.expectEqual(@as(i64, std.math.minInt(i64)), parseInt("-99999999999999999999999").?.value);
+    try std.testing.expectEqual(@as(i64, -std.math.maxInt(i64)), parseInt("-9223372036854775807").?.value);
+    try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), parseInt("9223372036854775808").?.value);
+}
+
+test "parseFloat keeps the sign of numbers past the i64 range" {
+    // Long integer parts continue in floating point; the sign is applied
+    // to the magnitude, so both signs give the same absolute value.
+    for ([_][]const u8{ "9223372036854775808", "99999999999999999999999", "123456789012345678901234567890.5" }) |digits| {
+        var buf: [64]u8 = undefined;
+        const neg = try std.fmt.bufPrint(&buf, "-{s}", .{digits});
+        const p = parseFloat(digits).?.value;
+        const n = parseFloat(neg).?.value;
+        try std.testing.expect(p > 0);
+        try std.testing.expectEqual(-p, n);
+    }
 }
 
 test "parseFloat accepts digit runs past i64 range" {
