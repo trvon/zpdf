@@ -311,14 +311,15 @@ const Index = struct {
 const DictParser = struct {
     data: []const u8,
     pos: usize = 0,
+    /// Operands of the operator being read; Op.operands points here and
+    /// stays valid until the next call to next(). Per parser, so that
+    /// concurrent extraction does not share it.
+    operand_buf: [48]i32 = undefined,
 
     const Op = struct {
         operator: u16,
         operands: []const i32,
     };
-
-    // Max operands per operator
-    var operand_buf: [48]i32 = undefined;
 
     fn next(self: *DictParser) !?Op {
         if (self.pos >= self.data.len) return null;
@@ -337,11 +338,11 @@ const DictParser = struct {
                     self.pos += 1;
                     op = (@as(u16, 12) << 8) | b1;
                 }
-                return Op{ .operator = op, .operands = operand_buf[0..op_count] };
+                return Op{ .operator = op, .operands = self.operand_buf[0..op_count] };
             } else if (b0 >= 28 and b0 != 31) {
                 // Operand
-                if (op_count >= operand_buf.len) return CffError.StackUnderflow; // Actually overflow
-                operand_buf[op_count] = try self.readNumber();
+                if (op_count >= self.operand_buf.len) return CffError.StackUnderflow; // Actually overflow
+                self.operand_buf[op_count] = try self.readNumber();
                 op_count += 1;
             } else {
                 // Reserved or 31 (which is also number prefix 30?) - 30 is representation for real number
@@ -353,8 +354,8 @@ const DictParser = struct {
                 // 28: shortint
                 // 29: longint
                 // 30: real
-                if (op_count >= operand_buf.len) return CffError.StackUnderflow;
-                operand_buf[op_count] = try self.readNumber();
+                if (op_count >= self.operand_buf.len) return CffError.StackUnderflow;
+                self.operand_buf[op_count] = try self.readNumber();
                 op_count += 1;
             }
         }
@@ -619,4 +620,51 @@ test "CFF unsupported charset format does not leak" {
     const data = try buildCharsetTestCff(allocator, &.{ 7, 0, 0, 0 });
     defer allocator.free(data);
     try std.testing.expectError(CffError.UnsupportedFeature, CffParser.init(allocator, data));
+}
+
+test "CFF Top DICT parsing is safe on concurrent threads" {
+    // DictParser kept its operands in one global buffer, so parsers on
+    // other threads overwrote them between parsing and use.
+    const allocator = std.testing.allocator;
+    const thread_count = 4;
+    const iterations = 20_000;
+
+    var fonts: [thread_count][]u8 = undefined;
+    var built: usize = 0;
+    defer for (fonts[0..built]) |font| allocator.free(font);
+    for (0..thread_count) |t| {
+        // 46 shortint operands of a per-thread value, then Private (18),
+        // which reads the first two as size and offset.
+        const value: u16 = 1000 + @as(u16, @intCast(t)) * 7;
+        var top_dict: [46 * 3 + 1]u8 = undefined;
+        for (0..46) |i| top_dict[i * 3 ..][0..3].* = .{ 28, @intCast(value >> 8), @truncate(value) };
+        top_dict[46 * 3] = 18;
+        fonts[t] = try buildTestCff(allocator, &top_dict, &.{});
+        built += 1;
+    }
+
+    const Worker = struct {
+        fn run(font: []const u8, expected: usize, mismatches: *usize) void {
+            for (0..iterations) |_| {
+                var parser = CffParser.init(std.testing.allocator, font) catch {
+                    mismatches.* += 1;
+                    continue;
+                };
+                defer parser.deinit();
+                if (parser.private_dict_size != expected or parser.private_dict_offset != expected) mismatches.* += 1;
+            }
+        }
+    };
+    var mismatches: [thread_count]usize = @splat(0);
+    {
+        // Join every worker started, also when a later spawn fails: they
+        // use this test's stack.
+        var threads: [thread_count]std.Thread = undefined;
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        while (started < thread_count) : (started += 1) {
+            threads[started] = try std.Thread.spawn(.{}, Worker.run, .{ fonts[started], 1000 + started * 7, &mismatches[started] });
+        }
+    }
+    for (mismatches) |m| try std.testing.expectEqual(@as(usize, 0), m);
 }
