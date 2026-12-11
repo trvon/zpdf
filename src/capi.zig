@@ -7,7 +7,16 @@ const is_wasm = builtin.cpu.arch == .wasm32 or builtin.cpu.arch == .wasm64;
 
 pub const ZpdfDocument = opaque {};
 
-var c_allocator: std.mem.Allocator = std.heap.page_allocator;
+/// Allocator behind every C API call. Hosts call in from several threads
+/// at once and make many small allocations per page; page_allocator turned
+/// each one into an mmap/munmap pair rounded up to a page. Use libc malloc
+/// when libc is linked, otherwise Zig's thread-caching SmpAllocator.
+const c_allocator: std.mem.Allocator = if (builtin.link_libc)
+    std.heap.c_allocator
+else if (builtin.single_threaded)
+    std.heap.page_allocator
+else
+    std.heap.smp_allocator;
 
 pub const CError = enum(c_int) {
     none = 0,
