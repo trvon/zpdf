@@ -1225,3 +1225,85 @@ test "page labels with negative /Nums keys or /St do not crash" {
         if (doc.getPageLabel(allocator, page)) |label| allocator.free(label);
     }
 }
+
+/// The C API, linked into this test binary through the export in capi.zig.
+const capi = struct {
+    const Document = opaque {};
+    extern fn zpdf_open_memory(data: [*]const u8, len: usize) ?*Document;
+    extern fn zpdf_close(handle: ?*Document) void;
+    extern fn zpdf_page_count(handle: ?*Document) c_int;
+    extern fn zpdf_extract_page(handle: ?*Document, page_num: c_int, out_len: *usize) ?[*]u8;
+    extern fn zpdf_free_buffer(ptr: ?[*]u8, len: usize) void;
+};
+
+comptime {
+    _ = @import("capi.zig");
+}
+
+test "C API extracts the same text from several threads at once" {
+    const allocator = std.testing.allocator;
+    const doc_count = 4;
+    const thread_count = 8;
+    const rounds = 25;
+
+    var pdfs: [doc_count][]u8 = undefined;
+    var built: usize = 0;
+    defer for (pdfs[0..built]) |pdf| allocator.free(pdf);
+    var expected: [doc_count][]u8 = undefined;
+    var expected_built: usize = 0;
+    defer for (expected[0..expected_built]) |text| allocator.free(text);
+
+    for (0..doc_count) |d| {
+        var pages: [3][]const u8 = undefined;
+        var page_bufs: [3][32]u8 = undefined;
+        for (0..3) |p| pages[p] = try std.fmt.bufPrint(&page_bufs[p], "Document {d} page {d}", .{ d, p });
+        pdfs[d] = try testpdf.generateMultiPagePdf(allocator, &pages);
+        built += 1;
+        expected[d] = try capiExtractAllPages(allocator, pdfs[d]);
+        expected_built += 1;
+        try std.testing.expect(std.mem.indexOf(u8, expected[d], pages[2]) != null);
+    }
+
+    const Worker = struct {
+        fn run(docs: *const [doc_count][]u8, want: *const [doc_count][]u8, first: usize, mismatches: *usize) void {
+            for (0..rounds) |r| {
+                const d = (first + r) % doc_count;
+                const got = capiExtractAllPages(std.testing.allocator, docs[d]) catch {
+                    mismatches.* += 1;
+                    continue;
+                };
+                defer std.testing.allocator.free(got);
+                if (!std.mem.eql(u8, got, want[d])) mismatches.* += 1;
+            }
+        }
+    };
+    var mismatches: [thread_count]usize = @splat(0);
+    {
+        // Join every worker started, also when a later spawn fails: they
+        // use this test's stack.
+        var threads: [thread_count]std.Thread = undefined;
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        while (started < thread_count) : (started += 1) {
+            threads[started] = try std.Thread.spawn(.{}, Worker.run, .{ &pdfs, &expected, started, &mismatches[started] });
+        }
+    }
+    for (mismatches) |m| try std.testing.expectEqual(@as(usize, 0), m);
+}
+
+/// Opens pdf through the C API and returns its pages' text joined by '\n'.
+fn capiExtractAllPages(allocator: std.mem.Allocator, pdf: []const u8) ![]u8 {
+    const handle = capi.zpdf_open_memory(pdf.ptr, pdf.len) orelse return error.OpenFailed;
+    defer capi.zpdf_close(handle);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    const pages: usize = @intCast(capi.zpdf_page_count(handle));
+    for (0..pages) |p| {
+        var len: usize = 0;
+        const text = capi.zpdf_extract_page(handle, @intCast(p), &len) orelse return error.ExtractFailed;
+        defer capi.zpdf_free_buffer(text, len);
+        try out.appendSlice(allocator, text[0..len]);
+        try out.append(allocator, '\n');
+    }
+    return out.toOwnedSlice(allocator);
+}
