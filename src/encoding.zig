@@ -380,7 +380,8 @@ pub const FontEncoding = struct {
         }
         // Binary search through sorted ranges (for bfrange entries)
         if (self.binarySearchRange(code)) |range| {
-            return range.dst_start + (code - range.src_start);
+            // Untrusted ranges can map past maxInt(u32): no mapping then.
+            return std.math.add(u32, range.dst_start, code - range.src_start) catch null;
         }
         return null;
     }
@@ -664,10 +665,11 @@ fn parseCIDWidths(allocator: std.mem.Allocator, cid_font: Object.Dict, resolve_f
             .array => |arr| {
                 // Individual widths
                 for (arr, 0..) |w, j| {
+                    const cid = std.math.add(u32, first_cid, std.math.cast(u32, j) orelse break) catch break;
                     if (getNumber(w)) |width| {
                         try cid_widths.append(allocator, .{
-                            .cid_start = first_cid + @as(u32, @intCast(j)),
-                            .cid_end = first_cid + @as(u32, @intCast(j)),
+                            .cid_start = cid,
+                            .cid_end = cid,
                             .width = width,
                         });
                     }
@@ -718,7 +720,7 @@ fn parseCIDSystemInfo(cid_font: Object.Dict, resolve_fn: *const fn (ctx: *const 
         encoding.cid_system_info.ordering = ordering;
     }
     if (csi.getNumber("Supplement")) |supplement| {
-        encoding.cid_system_info.supplement = @intFromFloat(supplement);
+        encoding.cid_system_info.supplement = std.math.lossyCast(i32, supplement);
     }
 }
 
@@ -767,8 +769,8 @@ fn getNumber(obj: Object) ?f64 {
 
 fn getNumberU32(obj: Object) ?u32 {
     return switch (obj) {
-        .integer => |i| if (i >= 0) @intCast(i) else null,
-        .real => |r| if (r >= 0) @intFromFloat(r) else null,
+        .integer => |i| std.math.cast(u32, i),
+        .real => |r| if (r >= 0 and r <= std.math.maxInt(u32)) @intFromFloat(r) else null,
         else => null,
     };
 }
@@ -933,6 +935,9 @@ fn parseBfChar(allocator: std.mem.Allocator, data: []const u8, pos: *usize, _: *
             pos.* += 9;
             return;
         }
+        // Any other end* keyword (endcmap, endbfrange, ...) closes a
+        // malformed section; skipToNextEntry stops there without progress.
+        if (matchAt(data, pos.*, "end")) return;
 
         // Parse source code: <XXXX>
         const src = parseHexToken(data, pos) orelse {
@@ -981,6 +986,8 @@ fn parseBfRange(allocator: std.mem.Allocator, data: []const u8, pos: *usize, ran
             pos.* += 10;
             return;
         }
+        // See parseBfChar: another end* keyword ends a malformed section.
+        if (matchAt(data, pos.*, "end")) return;
 
         // Parse: <start> <end> <dst_start> or <start> <end> [array]
         const src_start = parseHexToken(data, pos) orelse {
@@ -1020,6 +1027,7 @@ fn parseBfRange(allocator: std.mem.Allocator, data: []const u8, pos: *usize, ran
                 const dst = parseHexToken(data, pos) orelse break;
                 // Add to hash map instead of ranges
                 try encoding.cmap_hash.put(allocator, src, dst);
+                if (src == std.math.maxInt(u32)) break;
                 src += 1;
             }
         } else {
@@ -1154,7 +1162,8 @@ fn skipWhitespace(data: []const u8, pos: *usize) void {
     }
 }
 
-/// Skip to next valid entry (newline or '<') when parsing fails
+/// Skip to next valid entry (newline or '<') when parsing fails.
+/// Stops without progress at '<' and "end"; callers handle both.
 fn skipToNextEntry(data: []const u8, pos: *usize) void {
     while (pos.* < data.len) {
         const c = data[pos.*];
@@ -1547,4 +1556,78 @@ test "font metrics defaults" {
     try std.testing.expectEqual(@as(f64, 800), metrics.ascender);
     try std.testing.expectEqual(@as(f64, -200), metrics.descender);
     try std.testing.expectEqual(@as(f64, 700), metrics.cap_height);
+}
+
+fn parseTestCMap(cmap: []const u8) !FontEncoding {
+    var enc = FontEncoding.init(std.testing.allocator);
+    errdefer enc.deinit();
+    const stream = Object.Stream{ .dict = .{ .entries = &.{} }, .data = cmap };
+    try parseToUnicodeCMap(std.testing.allocator, stream, &enc);
+    return enc;
+}
+
+test "ToUnicode CMap with a foreign end keyword in a section terminates" {
+    // Fuzz inputs (timeouts): a malformed entry before an end* keyword other
+    // than the section's own left skipToNextEntry at "end" with no progress.
+    const cases = [_][]const u8{
+        "beginbfchar\n<01> x\nendcmap\n",
+        "beginbfchar\nendbfrange\n",
+        "beginbfchar\n<01>endcmap",
+        "beginbfrange\n<01> <02> x\nendcmap\n",
+        "beginbfrange\n<01> endbfchar",
+        "beginbfrange\nx endcmap <01> <02> <0041> endbfrange",
+    };
+    for (cases) |cmap| {
+        var enc = try parseTestCMap(cmap);
+        enc.deinit();
+    }
+
+    // Well-formed sections around a malformed one still parse.
+    var enc = try parseTestCMap("beginbfchar\n<01> <0041>\nendbfchar\n" ++
+        "beginbfchar\n<02> x\nendcmap\n" ++
+        "beginbfrange\n<03> <04> <0043>\nendbfrange\n");
+    defer enc.deinit();
+    try std.testing.expectEqual(@as(u32, 0x41), enc.cmap_hash.get(1).?);
+    try std.testing.expectEqual(@as(usize, 1), enc.cmap_ranges.len);
+}
+
+test "ToUnicode bfrange array ending at 0xFFFFFFFF does not overflow" {
+    var enc = try parseTestCMap("beginbfrange\n<FFFFFFFE> <FFFFFFFF> [<41> <42> <43>]\nendbfrange\n");
+    defer enc.deinit();
+    try std.testing.expectEqual(@as(u32, 0x42), enc.cmap_hash.get(0xFFFFFFFF).?);
+}
+
+test "ToUnicode bfrange destination past maxInt(u32) does not overflow" {
+    var enc = try parseTestCMap("beginbfrange\n<01> <02> <FFFFFFFF>\nendbfrange\n");
+    defer enc.deinit();
+    try std.testing.expectEqual(@as(?u32, 0xFFFFFFFF), enc.lookupCMap(0x01));
+    try std.testing.expectEqual(@as(?u32, null), enc.lookupCMap(0x02));
+}
+
+test "getNumberU32 rejects values outside u32" {
+    // Fuzz input (encoding.zig:770): a /W entry above maxInt(u32) was @intCast.
+    try std.testing.expectEqual(@as(?u32, null), getNumberU32(.{ .integer = 1 << 40 }));
+    try std.testing.expectEqual(@as(?u32, null), getNumberU32(.{ .integer = -1 }));
+    try std.testing.expectEqual(@as(?u32, null), getNumberU32(.{ .real = 1e20 }));
+    try std.testing.expectEqual(@as(?u32, null), getNumberU32(.{ .real = std.math.nan(f64) }));
+    try std.testing.expectEqual(@as(?u32, 7), getNumberU32(.{ .integer = 7 }));
+    try std.testing.expectEqual(@as(?u32, 7), getNumberU32(.{ .real = 7.9 }));
+}
+
+test "CID /W array starting near maxInt(u32) does not overflow" {
+    const resolve = struct {
+        fn f(_: *const anyopaque, obj: Object) Object {
+            return obj;
+        }
+    }.f;
+    var widths = [_]Object{ .{ .integer = 500 }, .{ .integer = 600 } };
+    var w = [_]Object{ .{ .integer = std.math.maxInt(u32) }, .{ .array = &widths } };
+    var entries = [_]Object.Dict.Entry{.{ .key = "W", .value = .{ .array = &w } }};
+    const dict = Object.Dict{ .entries = &entries };
+
+    var enc = FontEncoding.init(std.testing.allocator);
+    defer enc.deinit();
+    const ctx: u8 = 0;
+    try parseCIDWidths(std.testing.allocator, dict, &resolve, &ctx, &enc);
+    try std.testing.expectEqual(@as(usize, 1), enc.widths.cid_widths.len);
 }

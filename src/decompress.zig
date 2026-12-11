@@ -217,8 +217,9 @@ fn decodeFlateDecodeWithLimit(
                 } else 8;
 
                 // applyPredictor returns a new buffer; free the decoded one.
-                defer output.deinit(allocator);
-                return try applyPredictor(
+                // On error the errdefer above frees it (a defer here freed
+                // it twice).
+                const predicted = try applyPredictor(
                     allocator,
                     output.items,
                     predictor,
@@ -226,6 +227,8 @@ fn decodeFlateDecodeWithLimit(
                     colors,
                     bits,
                 );
+                output.deinit(allocator);
+                return predicted;
             }
         }
     }
@@ -750,6 +753,21 @@ test "predictors reject unsafe dimensions and unsupported TIFF bit depths" {
     try std.testing.expectError(error.InvalidFilterParams, applyTiffPredictor(allocator, "abc", 1, 1, 4));
     try std.testing.expectError(error.InvalidFilterParams, applyPngPredictor(allocator, "abc", 0, 1, 8));
     try std.testing.expectError(error.InvalidFilterParams, applyPngPredictor(allocator, "abc", 1, 1, 3));
+}
+
+test "FlateDecode with a rejected predictor frees its output once" {
+    // Fuzz input (ASan negative-size-param at decompress.zig:180): when
+    // applyPredictor failed, a defer and the errdefer both freed the output.
+    const hello = [_]u8{ 120, 156, 203, 72, 205, 201, 201, 87, 200, 64, 144, 0, 58, 46, 6, 125 };
+    var entries = [_]Object.Dict.Entry{
+        .{ .key = "Predictor", .value = .{ .integer = 2 } },
+        .{ .key = "BitsPerComponent", .value = .{ .integer = 4 } },
+    };
+    const params: Object = .{ .dict = .{ .entries = &entries } };
+    try std.testing.expectError(
+        DecompressError.InvalidFilterParams,
+        decompressStream(std.testing.allocator, &hello, .{ .name = "FlateDecode" }, params),
+    );
 }
 
 test "FlateDecode enforces output limit while streaming" {

@@ -229,6 +229,15 @@ pub fn findStartxref(data: []const u8) ?usize {
 // NUMBER PARSING
 // ============================================================================
 
+/// value * 10 + digit, or null when that leaves the i64 range.
+fn appendDigit(value: i64, digit_char: u8) ?i64 {
+    const shifted = @mulWithOverflow(value, 10);
+    if (shifted[1] != 0) return null;
+    const sum = @addWithOverflow(shifted[0], @as(i64, digit_char - '0'));
+    if (sum[1] != 0) return null;
+    return sum[0];
+}
+
 /// Fast integer parsing - content streams are full of numbers
 pub fn parseInt(data: []const u8) ?struct { value: i64, consumed: usize } {
     if (data.len == 0) return null;
@@ -247,21 +256,30 @@ pub fn parseInt(data: []const u8) ?struct { value: i64, consumed: usize } {
     if (i >= data.len or data[i] < '0' or data[i] > '9') return null;
 
     var value: i64 = 0;
+    var overflow = false;
 
-    // SIMD path for long numbers (rare but possible)
-    // For typical PDF numbers (< 8 digits), scalar is fine
+    // Saturate on long digit runs; the input is untrusted. Overflow
+    // saturates to the bound of the number's sign, so -9223372036854775808
+    // and below give minInt(i64).
     while (i < data.len and data[i] >= '0' and data[i] <= '9') : (i += 1) {
-        value = value * 10 + (data[i] - '0');
+        if (!overflow) {
+            if (appendDigit(value, data[i])) |next| value = next else overflow = true;
+        }
     }
 
-    return .{
-        .value = if (negative) -value else value,
-        .consumed = i,
-    };
+    const result: i64 = if (overflow)
+        (if (negative) std.math.minInt(i64) else std.math.maxInt(i64))
+    else if (negative) -value else value;
+    return .{ .value = result, .consumed = i };
 }
 
+pub const ParsedFloat = struct { value: f64, consumed: usize };
+
+/// Digits that always fit in an i64 accumulator (10^18 < 2^63).
+const max_fast_digits = 18;
+
 /// Fast float parsing
-pub fn parseFloat(data: []const u8) ?struct { value: f64, consumed: usize } {
+pub fn parseFloat(data: []const u8) ?ParsedFloat {
     if (data.len == 0) return null;
 
     var i: usize = 0;
@@ -281,8 +299,11 @@ pub fn parseFloat(data: []const u8) ?struct { value: f64, consumed: usize } {
     var has_int = false;
     var has_frac = false;
 
-    // Integer part
+    // Integer part. A run longer than max_fast_digits could overflow i64;
+    // such numbers (rare, and untrusted) go to parseFloatLong.
+    const int_start = i;
     while (i < data.len and data[i] >= '0' and data[i] <= '9') : (i += 1) {
+        if (i - int_start == max_fast_digits) return parseFloatLong(data);
         int_part = int_part * 10 + (data[i] - '0');
         has_int = true;
     }
@@ -293,6 +314,7 @@ pub fn parseFloat(data: []const u8) ?struct { value: f64, consumed: usize } {
 
         // Fractional part
         while (i < data.len and data[i] >= '0' and data[i] <= '9') : (i += 1) {
+            if (frac_digits == max_fast_digits) return parseFloatLong(data);
             frac_part = frac_part * 10 + (data[i] - '0');
             frac_digits += 1;
             has_frac = true;
@@ -302,6 +324,71 @@ pub fn parseFloat(data: []const u8) ?struct { value: f64, consumed: usize } {
     if (!has_int and !has_frac) return null;
 
     var value: f64 = @floatFromInt(int_part);
+    if (frac_digits > 0) {
+        const divisor = std.math.pow(f64, 10.0, @floatFromInt(frac_digits));
+        value += @as(f64, @floatFromInt(frac_part)) / divisor;
+    }
+
+    return .{
+        .value = if (negative) -value else value,
+        .consumed = i,
+    };
+}
+
+/// parseFloat for numbers with more than max_fast_digits integer or
+/// fractional digits. Same result as parseFloat where both apply.
+noinline fn parseFloatLong(data: []const u8) ?ParsedFloat {
+    var i: usize = 0;
+    var negative = false;
+    if (data[0] == '-') {
+        negative = true;
+        i = 1;
+    } else if (data[0] == '+') {
+        i = 1;
+    }
+
+    var int_part: i64 = 0;
+    // Integer digits past i64 range continue in floating point.
+    var int_big: ?f64 = null;
+    var frac_part: i64 = 0;
+    var frac_digits: u32 = 0;
+    var frac_full = false;
+    var has_int = false;
+    var has_frac = false;
+
+    while (i < data.len and data[i] >= '0' and data[i] <= '9') : (i += 1) {
+        const digit: f64 = @floatFromInt(data[i] - '0');
+        if (int_big) |big| {
+            int_big = big * 10 + digit;
+        } else if (appendDigit(int_part, data[i])) |next| {
+            int_part = next;
+        } else {
+            int_big = @as(f64, @floatFromInt(int_part)) * 10 + digit;
+        }
+        has_int = true;
+    }
+
+    if (i < data.len and data[i] == '.') {
+        i += 1;
+
+        // Fractional digits that no longer fit in i64 are below f64
+        // precision and are consumed but dropped.
+        while (i < data.len and data[i] >= '0' and data[i] <= '9') : (i += 1) {
+            if (!frac_full) {
+                if (appendDigit(frac_part, data[i])) |next| {
+                    frac_part = next;
+                    frac_digits += 1;
+                } else {
+                    frac_full = true;
+                }
+            }
+            has_frac = true;
+        }
+    }
+
+    if (!has_int and !has_frac) return null;
+
+    var value: f64 = int_big orelse @floatFromInt(int_part);
     if (frac_digits > 0) {
         const divisor = std.math.pow(f64, 10.0, @floatFromInt(frac_digits));
         value += @as(f64, @floatFromInt(frac_part)) / divisor;
@@ -533,6 +620,54 @@ test "parseFloat" {
 
     const result3 = parseFloat(".25");
     try std.testing.expectApproxEqRel(@as(f64, 0.25), result3.?.value, 0.00001);
+}
+
+test "parseInt saturates on long digit runs" {
+    const r = parseInt("99999999999999999999999").?;
+    try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), r.value);
+    try std.testing.expectEqual(@as(usize, 23), r.consumed);
+}
+
+test "parseInt saturates negative numbers to minInt(i64)" {
+    try std.testing.expectEqual(@as(i64, std.math.minInt(i64)), parseInt("-9223372036854775808").?.value);
+    try std.testing.expectEqual(@as(i64, std.math.minInt(i64)), parseInt("-99999999999999999999999").?.value);
+    try std.testing.expectEqual(@as(i64, -std.math.maxInt(i64)), parseInt("-9223372036854775807").?.value);
+    try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), parseInt("9223372036854775808").?.value);
+}
+
+test "parseFloat keeps the sign of numbers past the i64 range" {
+    // Long integer parts continue in floating point; the sign is applied
+    // to the magnitude, so both signs give the same absolute value.
+    for ([_][]const u8{ "9223372036854775808", "99999999999999999999999", "123456789012345678901234567890.5" }) |digits| {
+        var buf: [64]u8 = undefined;
+        const neg = try std.fmt.bufPrint(&buf, "-{s}", .{digits});
+        const p = parseFloat(digits).?.value;
+        const n = parseFloat(neg).?.value;
+        try std.testing.expect(p > 0);
+        try std.testing.expectEqual(-p, n);
+    }
+}
+
+test "parseFloat accepts digit runs past i64 range" {
+    // Fuzz input: long integer and fractional runs overflowed the i64 accumulators.
+    const long_int = "1000000000000000000000000000000";
+    const a = parseFloat(long_int).?;
+    try std.testing.expectEqual(long_int.len, a.consumed);
+    try std.testing.expectApproxEqRel(@as(f64, 1e30), a.value, 1e-12);
+
+    const long_frac = "0.9999999999999999999999999999999999999999 ";
+    const b = parseFloat(long_frac).?;
+    try std.testing.expectEqual(long_frac.len - 1, b.consumed);
+    try std.testing.expectApproxEqRel(@as(f64, 1.0), b.value, 1e-12);
+
+    const c = parseFloat("-9999999999999999999999999.5555555555555555555555555").?;
+    try std.testing.expectApproxEqRel(@as(f64, -1e25), c.value, 1e-12);
+}
+
+test "parseFloat keeps 19-digit fractions that fit in i64" {
+    const r = parseFloat("0.1234567890123456789").?;
+    const expected = @as(f64, @floatFromInt(@as(i64, 1234567890123456789))) / std.math.pow(f64, 10.0, 19.0);
+    try std.testing.expectEqual(expected, r.value);
 }
 
 test "findStringEnd" {

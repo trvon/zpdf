@@ -30,6 +30,24 @@ pub fn build(b: *std.Build) void {
 
     b.installArtifact(shared_lib);
 
+    // Static C API for hosts that link zpdf into their own image (the yams
+    // zyp plugin). Loading libzpdf.dylib beside a plugin lets the plugin bind
+    // to libzpdf's linker-defined ___dso_handle, so the plugin's exit-time
+    // destructors outlive a dlclose of the plugin.
+    const capi_static = b.addLibrary(.{
+        .linkage = .static,
+        .name = "zpdf_capi",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/capi.zig"),
+            .target = target,
+            .optimize = optimize,
+            .pic = true,
+        }),
+    });
+    capi_static.bundle_compiler_rt = true;
+
+    b.installArtifact(capi_static);
+
     const shared_step = b.step("shared", "Build shared library for FFI");
     shared_step.dependOn(&shared_lib.step);
 
@@ -138,6 +156,26 @@ pub fn build(b: *std.Build) void {
 
     const run_encoding_unit_tests = b.addRunArtifact(encoding_unit_tests);
 
+    const markdown_unit_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/markdown.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+
+    const run_markdown_unit_tests = b.addRunArtifact(markdown_unit_tests);
+
+    const cff_unit_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cff.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+
+    const run_cff_unit_tests = b.addRunArtifact(cff_unit_tests);
+
     const compat_unit_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/compat.zig"),
@@ -195,6 +233,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_parser_unit_tests.step);
     test_step.dependOn(&run_xref_unit_tests.step);
     test_step.dependOn(&run_encoding_unit_tests.step);
+    test_step.dependOn(&run_markdown_unit_tests.step);
+    test_step.dependOn(&run_cff_unit_tests.step);
     test_step.dependOn(&run_compat_unit_tests.step);
     test_step.dependOn(&run_interpreter_unit_tests.step);
     test_step.dependOn(&run_testpdf_unit_tests.step);

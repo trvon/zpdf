@@ -1114,7 +1114,7 @@ pub const Document = struct {
         var i: usize = 0;
         while (i + 1 < nums_arr.len) : (i += 2) {
             const start = switch (nums_arr[i]) {
-                .integer => |n| @as(usize, @intCast(n)),
+                .integer => |n| std.math.cast(usize, n) orelse continue,
                 else => continue,
             };
             if (start > page_idx) break;
@@ -1138,8 +1138,8 @@ pub const Document = struct {
         const label_dict = best_label_dict orelse return null;
 
         // /St (start value, default 1), /S (style), /P (prefix)
-        const st: usize = if (label_dict.getInt("St")) |v| @intCast(v) else 1;
-        const page_number = st + (page_idx - range_start);
+        const st: usize = if (label_dict.getInt("St")) |v| std.math.cast(usize, v) orelse 1 else 1;
+        const page_number = std.math.add(usize, st, page_idx - range_start) catch return null;
         const style = label_dict.getName("S");
         const prefix = label_dict.getString("P");
 
@@ -1543,9 +1543,9 @@ pub const Document = struct {
                 if (std.mem.eql(u8, op, "cm") and operand_count >= 6) {
                     // Concatenate matrix
                     const new: [6]f64 = .{
-                        operands[0].number, operands[1].number,
-                        operands[2].number, operands[3].number,
-                        operands[4].number, operands[5].number,
+                        operands[0].asNumber(), operands[1].asNumber(),
+                        operands[2].asNumber(), operands[3].asNumber(),
+                        operands[4].asNumber(), operands[5].asNumber(),
                     };
                     ctm = multiplyMatrix(new, ctm);
                 } else if (std.mem.eql(u8, op, "Do") and operand_count >= 1 and operands[0] == .name) {
@@ -2115,7 +2115,7 @@ fn extractContentStream(
                     if (operands[0] == .name) {
                         current_font = lookupFont(font_cache, &key_buf, page_num, operands[0].name);
                     }
-                    font_size = operands[1].number;
+                    font_size = operands[1].asNumber();
                     if (mode == .bounds) {
                         mode.bounds.setFontSize(font_size);
                     }
@@ -2124,7 +2124,7 @@ fn extractContentStream(
                     switch (mode) {
                         .stream => {
                             const wmode = if (current_font) |f| f.wmode else 0;
-                            const displacement = if (wmode == 1) operands[0].number else operands[1].number;
+                            const displacement = if (wmode == 1) operands[0].asNumber() else operands[1].asNumber();
                             // Use max(font_size, last_text_font_size) so that a small
                             // superscript font doesn't shrink the line-break threshold
                             // below the displacement used for super/subscript positioning.
@@ -2132,11 +2132,11 @@ fn extractContentStream(
                             if (@abs(displacement) > ref_size * 0.7 and prev_y != 0) {
                                 try writer.writeByte('\n');
                             }
-                            prev_y = operands[1].number;
+                            prev_y = operands[1].asNumber();
                         },
                         .bounds => |collector| {
-                            current_x += operands[0].number;
-                            current_y += operands[1].number;
+                            current_x += operands[0].asNumber();
+                            current_y += operands[1].asNumber();
                             try collector.flush();
                             collector.setPosition(current_x, current_y);
                         },
@@ -2147,18 +2147,18 @@ fn extractContentStream(
                     switch (mode) {
                         .stream => {
                             const wmode = if (current_font) |f| f.wmode else 0;
-                            const new_pos = if (wmode == 1) operands[4].number else operands[5].number;
+                            const new_pos = if (wmode == 1) operands[4].asNumber() else operands[5].asNumber();
                             const prev_pos = if (wmode == 1) prev_x else prev_y;
                             const ref_size = @max(font_size, last_text_font_size);
                             if (@abs(new_pos - prev_pos) > ref_size * 0.7 and prev_pos != 0) {
                                 try writer.writeByte('\n');
                             }
-                            prev_x = operands[4].number;
-                            prev_y = operands[5].number;
+                            prev_x = operands[4].asNumber();
+                            prev_y = operands[5].asNumber();
                         },
                         .bounds => |collector| {
-                            current_x = operands[4].number;
-                            current_y = operands[5].number;
+                            current_x = operands[4].asNumber();
+                            current_y = operands[5].asNumber();
                             try collector.flush();
                             collector.setPosition(current_x, current_y);
                         },
@@ -2419,7 +2419,7 @@ fn extractMcidFromDict(operand: interpreter.Operand) ?i32 {
             while (i + 1 < arr.len) : (i += 1) {
                 if (arr[i] == .name and std.mem.eql(u8, arr[i].name, "MCID")) {
                     if (arr[i + 1] == .number) {
-                        return @intFromFloat(arr[i + 1].number);
+                        return std.math.lossyCast(i32, arr[i + 1].number);
                     }
                 }
             }
@@ -2444,7 +2444,7 @@ fn extractMcidFromOperands(operands: []const interpreter.Operand, property_start
     while (i + 1 < operands.len) : (i += 1) {
         if (operands[i] == .name and std.mem.eql(u8, operands[i].name, "MCID")) {
             if (operands[i + 1] == .number) {
-                return @intFromFloat(operands[i + 1].number);
+                return std.math.lossyCast(i32, operands[i + 1].number);
             }
         }
     }
