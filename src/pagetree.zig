@@ -239,7 +239,9 @@ fn walkPageTree(
     // Get inherited attributes at this level
     const mediabox = extractBox(dict, "MediaBox") orelse inherited_mediabox;
     const cropbox = extractBox(dict, "CropBox") orelse inherited_cropbox;
-    const rotation = @as(i32, @intCast(dict.getInt("Rotate") orelse inherited_rotation));
+    // Malformed files can hold any integer here; keep it in 0..359 so the
+    // cast cannot trap.
+    const rotation: i32 = if (dict.getInt("Rotate")) |r| @intCast(@mod(r, 360)) else inherited_rotation;
 
     var resources = inherited_resources;
     if (dict.get("Resources")) |res_obj| {

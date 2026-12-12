@@ -101,25 +101,32 @@ pub const CffParser = struct {
         var p = DictParser{ .data = data };
         while (try p.next()) |op| {
             switch (op.operator) {
+                // Offsets and sizes from the file; a negative value is
+                // malformed and must not reach @intCast.
                 15 => { // Charset
-                    if (op.operands.len > 0) self.charset_offset = @intCast(op.operands[0]);
+                    if (op.operands.len > 0) self.charset_offset = try offsetOperand(op.operands[0]);
                 },
                 16 => { // Encoding
-                    if (op.operands.len > 0) self.encoding_offset = @intCast(op.operands[0]);
+                    if (op.operands.len > 0) self.encoding_offset = try offsetOperand(op.operands[0]);
                 },
                 17 => { // CharStrings
-                    if (op.operands.len > 0) self.charstrings_offset = @intCast(op.operands[0]);
+                    if (op.operands.len > 0) self.charstrings_offset = try offsetOperand(op.operands[0]);
                 },
                 18 => { // Private
                     if (op.operands.len >= 2) {
-                        self.private_dict_size = @intCast(op.operands[0]);
-                        self.private_dict_offset = @intCast(op.operands[1]);
+                        self.private_dict_size = try offsetOperand(op.operands[0]);
+                        self.private_dict_offset = try offsetOperand(op.operands[1]);
                     }
                 },
                 // We ignore other operators for now
                 else => {},
             }
         }
+    }
+
+    fn offsetOperand(v: i32) !usize {
+        if (v < 0) return CffError.TruncatedData;
+        return @intCast(v);
     }
 
     fn parseCharset(self: *CffParser) !void {
@@ -158,7 +165,7 @@ pub const CffParser = struct {
                     const n_left = cursor.readCard8();
                     for (0..(n_left + 1)) |i| {
                         if (gid + i < num_glyphs) {
-                            self.charsets[gid + i] = first_sid + @as(u16, @intCast(i));
+                            self.charsets[gid + i] = first_sid +% @as(u16, @truncate(i));
                         }
                     }
                     gid += n_left + 1;
@@ -170,7 +177,7 @@ pub const CffParser = struct {
                     const n_left = cursor.readCard16();
                     for (0..(n_left + 1)) |i| {
                         if (gid + i < num_glyphs) {
-                            self.charsets[gid + i] = first_sid + @as(u16, @intCast(i));
+                            self.charsets[gid + i] = first_sid +% @as(u16, @truncate(i));
                         }
                     }
                     gid += n_left + 1;
@@ -252,15 +259,23 @@ const Index = struct {
         if (cursor.remaining() < 1) return CffError.TruncatedData;
         const off_size = cursor.readCard8();
 
+        // OffSize is 1..4 (CFF spec 5); anything else is malformed.
+        if (off_size < 1 or off_size > 4) return CffError.TruncatedData;
+
         const offsets_offset = cursor.pos;
-        // Skip offsets array: (count + 1) * off_size
-        const offsets_len = (count + 1) * @as(usize, off_size);
+        // Skip offsets array: (count + 1) * off_size, in usize so a count of
+        // 65535 cannot overflow.
+        const count_usize: usize = count;
+        const offsets_len = (count_usize + 1) * @as(usize, off_size);
         if (cursor.remaining() < offsets_len) return CffError.TruncatedData;
 
         // Read last offset to skip data
         // We need to peek at the last offset to know data size
-        var temp_cursor = Cursor{ .data = cursor.data, .pos = offsets_offset + (count * off_size) };
-        const data_size = temp_cursor.readOffSize(off_size) - 1; // Offsets are 1-based usually relative to data start
+        var temp_cursor = Cursor{ .data = cursor.data, .pos = offsets_offset + count_usize * off_size };
+        const last_offset = temp_cursor.readOffSize(off_size);
+        // Offsets are 1-based; 0 is malformed.
+        if (last_offset == 0) return CffError.TruncatedData;
+        const data_size = last_offset - 1;
 
         cursor.pos += offsets_len;
         const data_offset = cursor.pos;
@@ -287,7 +302,8 @@ const Index = struct {
         const end = cursor.readOffSize(self.off_size);
 
         // Offsets are relative to byte preceding data array. So offset 1 means start of data.
-        // real_start = data_offset + start - 1
+        // real_start = data_offset + start - 1; offsets are 1-based, so 0 is malformed.
+        if (start == 0 or end == 0) return &[_]u8{};
         const real_start = self.data_offset + start - 1;
         const real_end = self.data_offset + end - 1;
 
@@ -428,7 +444,10 @@ const DictParser = struct {
             }
             const f = std.fmt.parseFloat(f64, buf[0..buf_len]) catch 0.0;
             if (std.math.isNan(f) or std.math.isInf(f)) return 0;
-            return @intFromFloat(@round(f));
+            // Out-of-range reals would trap in @intFromFloat.
+            const lo: f64 = @floatFromInt(std.math.minInt(i32));
+            const hi: f64 = @floatFromInt(std.math.maxInt(i32));
+            return @intFromFloat(@round(std.math.clamp(f, lo, hi)));
         }
         return 0;
     }
@@ -437,6 +456,24 @@ const DictParser = struct {
 // ============================================================================
 // TESTS
 // ============================================================================
+
+test "CFF parser rejects malformed indexes without trapping" {
+    // Header (1.0, hdrSize 4) then a Name INDEX with count 65535 and a bad
+    // offSize, then one with offSize 1 and a zero last offset.
+    const bad_off_size = [_]u8{ 1, 0, 4, 1, 0xFF, 0xFF, 9 };
+    try std.testing.expectError(CffError.TruncatedData, CffParser.init(std.testing.allocator, &bad_off_size));
+    const zero_offset = [_]u8{ 1, 0, 4, 1, 0, 1, 1, 0, 0 };
+    try std.testing.expectError(CffError.TruncatedData, CffParser.init(std.testing.allocator, &zero_offset));
+    // Huge count with too little data.
+    const huge = [_]u8{ 1, 0, 4, 1, 0xFF, 0xFF, 4, 0, 0, 0, 1 };
+    try std.testing.expectError(CffError.TruncatedData, CffParser.init(std.testing.allocator, &huge));
+}
+
+test "DictParser clamps out-of-range reals" {
+    // 9E20: nibbles 9, B('E'), 2, 0, F
+    var p = DictParser{ .data = &[_]u8{ 0x1E, 0x9B, 0x20, 0xFF }, .pos = 0 };
+    try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), try p.readNumber());
+}
 
 test "DictParser decodes CFF real number nibbles" {
     // Encode 3.14: nibbles 3, A('.'), 1, 4, F(end)

@@ -7,7 +7,10 @@ const is_wasm = builtin.cpu.arch == .wasm32 or builtin.cpu.arch == .wasm64;
 
 pub const ZpdfDocument = opaque {};
 
-var c_allocator: std.mem.Allocator = std.heap.page_allocator;
+// malloc when libc is linked (mobile and desktop builds): the API hands out
+// many small buffers (one per word), and the page allocator would spend a
+// whole page on each.
+const c_allocator: std.mem.Allocator = if (builtin.link_libc) std.heap.c_allocator else std.heap.page_allocator;
 
 pub const CError = enum(c_int) {
     none = 0,
@@ -232,6 +235,68 @@ export fn zpdf_free_bounds(ptr: ?[*]CTextSpan, count: usize) void {
         }
         c_allocator.free(p[0..count]);
     }
+}
+
+/// A word and its box in PDF user space (y up).
+pub const CWord = extern struct {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    text: [*]const u8,
+    text_len: usize,
+    font_size: f64,
+};
+
+/// Words on a page with boxes from glyph metrics and the page's text and
+/// graphics matrices. Free with zpdf_free_words. Returns null with
+/// out_count = 0 when the page has no text.
+export fn zpdf_extract_words(handle: ?*ZpdfDocument, page_num: c_int, out_count: *usize) ?[*]CWord {
+    out_count.* = 0;
+    const h = handle orelse return null;
+    if (page_num < 0) return null;
+    const doc: *zpdf.Document = @ptrCast(@alignCast(h));
+    const words = doc.extractWords(@intCast(page_num), c_allocator) catch return null;
+    defer zpdf.geometry.freeWords(c_allocator, words);
+    if (words.len == 0) return null;
+
+    const out = c_allocator.alloc(CWord, words.len) catch return null;
+    var copied: usize = 0;
+    errdefer {
+        for (out[0..copied]) |w| c_allocator.free(@constCast(w.text)[0..w.text_len]);
+        c_allocator.free(out);
+    }
+    for (words, 0..) |w, i| {
+        const text = c_allocator.dupe(u8, w.text) catch {
+            for (out[0..copied]) |cw| c_allocator.free(@constCast(cw.text)[0..cw.text_len]);
+            c_allocator.free(out);
+            return null;
+        };
+        out[i] = .{ .x0 = w.x0, .y0 = w.y0, .x1 = w.x1, .y1 = w.y1, .text = text.ptr, .text_len = text.len, .font_size = w.font_size };
+        copied = i + 1;
+    }
+    out_count.* = words.len;
+    return out.ptr;
+}
+
+export fn zpdf_free_words(ptr: ?[*]CWord, count: usize) void {
+    const p = ptr orelse return;
+    for (p[0..count]) |w| {
+        if (w.text_len > 0) c_allocator.free(@constCast(w.text)[0..w.text_len]);
+    }
+    c_allocator.free(p[0..count]);
+}
+
+/// Page boxes ([x0, y0, x1, y1] in user space) and /Rotate in degrees.
+export fn zpdf_get_page_geometry(handle: ?*ZpdfDocument, page_num: c_int, media_box: *[4]f64, crop_box: *[4]f64, rotation: *c_int) c_int {
+    const h = handle orelse return -1;
+    if (page_num < 0) return -1;
+    const doc: *const zpdf.Document = @ptrCast(@alignCast(h));
+    const g = doc.getPageGeometry(@intCast(page_num)) orelse return -1;
+    media_box.* = g.media_box;
+    crop_box.* = g.crop_box;
+    rotation.* = g.rotation;
+    return 0;
 }
 
 /// Extract text from a single page in reading order (visual order)

@@ -29,6 +29,7 @@ pub const layout = @import("layout.zig");
 pub const structtree = @import("structtree.zig");
 pub const markdown = @import("markdown.zig");
 pub const outline = @import("outline.zig");
+pub const geometry = @import("geometry.zig");
 
 // Re-exports
 pub const Object = parser.Object;
@@ -37,6 +38,7 @@ pub const XRefTable = xref.XRefTable;
 pub const Page = pagetree.Page;
 pub const FontEncoding = encoding.FontEncoding;
 pub const TextSpan = layout.TextSpan;
+pub const Word = geometry.Word;
 pub const LayoutResult = layout.LayoutResult;
 pub const StructTree = structtree.StructTree;
 pub const StructElement = structtree.StructElement;
@@ -980,6 +982,83 @@ pub const Document = struct {
     }
 
     /// Get page metadata
+    /// Page boxes and rotation, for mapping user space to a rendered page.
+    pub const PageGeometry = struct {
+        media_box: [4]f64,
+        crop_box: [4]f64,
+        rotation: i32,
+    };
+
+    pub fn getPageGeometry(self: *const Document, page_num: usize) ?PageGeometry {
+        if (page_num >= self.pages.items.len) return null;
+        const page = self.pages.items[page_num];
+        const media = normalizeBox(page.media_box);
+        // The visible area is the crop box clipped to the media box
+        // (ISO 32000-1, 14.11.2); an empty intersection falls back to media.
+        const c = normalizeBox(page.crop_box);
+        var crop = [4]f64{ @max(c[0], media[0]), @max(c[1], media[1]), @min(c[2], media[2]), @min(c[3], media[3]) };
+        if (crop[2] <= crop[0] or crop[3] <= crop[1]) crop = media;
+        // /Rotate must be a multiple of 90; round anything else to the nearest.
+        const r = @mod(page.rotation, 360);
+        const rotation: i32 = @mod(@divFloor(r + 45, 90) * 90, 360);
+        return .{ .media_box = media, .crop_box = crop, .rotation = rotation };
+    }
+
+    fn normalizeBox(b: [4]f64) [4]f64 {
+        return .{ @min(b[0], b[2]), @min(b[1], b[3]), @max(b[0], b[2]), @max(b[1], b[3]) };
+    }
+
+    /// Words on a page with boxes in PDF user space (y up), in content order.
+    /// Boxes come from glyph advances (font widths, Tc, Tw, Tz, TJ), the text
+    /// and graphics matrices and the font's ascent/descent. Caller frees with
+    /// `geometry.freeWords`.
+    pub fn extractWords(self: *Document, page_num: usize, allocator: std.mem.Allocator) ![]Word {
+        if (page_num >= self.pages.items.len) return error.PageNotFound;
+        const page = self.pages.items[page_num];
+        const parse_allocator = self.parsing_arena.allocator();
+        var scratch_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch_arena.deinit();
+        const scratch_allocator = scratch_arena.allocator();
+
+        var collector = geometry.WordCollector.init(allocator);
+        defer collector.deinit();
+
+        const content = pagetree.getPageContentsLimited(
+            parse_allocator,
+            scratch_allocator,
+            self.data,
+            &self.xref_table,
+            page,
+            &self.object_cache,
+            self.page_decompress_limit,
+        ) catch return collector.toOwnedSlice();
+        if (content.len == 0) return collector.toOwnedSlice();
+
+        try self.ensurePageFonts(page_num);
+
+        var budget = DecompressBudget{ .remaining = self.page_decompress_limit };
+        if (!budget.take(content.len)) return collector.toOwnedSlice();
+        var forms: FormCache = .empty;
+        const ctx = ExtractionContext{
+            .parse_allocator = parse_allocator,
+            .scratch_allocator = scratch_allocator,
+            .data = self.data,
+            .xref_table = &self.xref_table,
+            .object_cache = &self.object_cache,
+            .font_cache = &self.font_cache,
+            .page_num = page_num,
+            .depth = 0,
+            .budget = &budget,
+            .forms = &forms,
+        };
+        var state = GlyphState{};
+        collectGlyphs(content, page.resources, &ctx, &state, &collector) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            // Corrupt content: keep the words found so far.
+        };
+        return collector.toOwnedSlice();
+    }
+
     pub fn getPageInfo(self: *const Document, page_num: usize) ?PageInfo {
         if (page_num >= self.pages.items.len) return null;
 
@@ -1916,10 +1995,20 @@ pub fn decodePdfString(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
 /// Bytes a page's extraction may still decompress.
 const DecompressBudget = struct {
     remaining: usize,
+    /// Form XObject content run on this page, counted on every Do. Forms are
+    /// decompressed once but can be drawn many times, and nested forms that
+    /// draw each other k times would run k^MAX_DEPTH times without a cap.
+    work_remaining: usize = 64 * 1024 * 1024,
 
     fn take(self: *DecompressBudget, n: usize) bool {
         if (n > self.remaining) return false;
         self.remaining -= n;
+        return true;
+    }
+
+    fn takeWork(self: *DecompressBudget, n: usize) bool {
+        if (n > self.work_remaining) return false;
+        self.work_remaining -= n;
         return true;
     }
 };
@@ -2243,6 +2332,297 @@ fn extractContentStream(
     }
 }
 
+/// Graphics state used by the glyph interpreter (the part of the PDF
+/// graphics state that affects where text lands).
+const GlyphState = struct {
+    ctm: geometry.Matrix = geometry.identity,
+    font: ?*const encoding.FontEncoding = null,
+    font_size: f64 = 0,
+    char_spacing: f64 = 0,
+    word_spacing: f64 = 0,
+    horizontal_scale: f64 = 1,
+    leading: f64 = 0,
+    rise: f64 = 0,
+};
+
+const MAX_GSTATE_DEPTH = 64;
+
+/// Walks a content stream and reports every shown glyph to `collector`.
+/// `state` is the graphics state on entry (forms inherit the caller's).
+fn collectGlyphs(
+    content: []const u8,
+    resources: ?Object.Dict,
+    ctx: *const ExtractionContext,
+    entry_state: *const GlyphState,
+    collector: *geometry.WordCollector,
+) anyerror!void {
+    var lexer = interpreter.ContentLexer.init(ctx.scratch_allocator, content);
+    var operands: [128]interpreter.Operand = undefined;
+    var operand_count: usize = 0;
+
+    var gs = entry_state.*;
+    var stack: [MAX_GSTATE_DEPTH]GlyphState = undefined;
+    var depth: usize = 0;
+    var tm: geometry.Matrix = geometry.identity;
+    var tlm: geometry.Matrix = geometry.identity;
+    var key_buf: [256]u8 = undefined;
+
+    while (try lexer.next()) |token| {
+        if (pushOperand(&operands, &operand_count, token)) continue;
+        const op = token.operator;
+        defer operand_count = 0;
+        const ops = operands[0..operand_count];
+
+        if (std.mem.eql(u8, op, "q")) {
+            if (depth < MAX_GSTATE_DEPTH) {
+                stack[depth] = gs;
+                depth += 1;
+            }
+        } else if (std.mem.eql(u8, op, "Q")) {
+            if (depth > 0) {
+                depth -= 1;
+                gs = stack[depth];
+            }
+        } else if (std.mem.eql(u8, op, "cm")) {
+            if (ops.len >= 6) gs.ctm = geometry.mul(matrixFrom(ops[ops.len - 6 ..]), gs.ctm);
+        } else if (std.mem.eql(u8, op, "BT")) {
+            tm = geometry.identity;
+            tlm = geometry.identity;
+        } else if (std.mem.eql(u8, op, "ET")) {
+            try collector.flush();
+        } else if (std.mem.eql(u8, op, "Tf")) {
+            if (ops.len >= 2) {
+                if (ops[0] == .name) gs.font = lookupFont(ctx.font_cache, &key_buf, ctx.page_num, ops[0].name);
+                gs.font_size = ops[1].asNumber();
+            }
+        } else if (std.mem.eql(u8, op, "Tc")) {
+            if (ops.len >= 1) gs.char_spacing = ops[0].asNumber();
+        } else if (std.mem.eql(u8, op, "Tw")) {
+            if (ops.len >= 1) gs.word_spacing = ops[0].asNumber();
+        } else if (std.mem.eql(u8, op, "Tz")) {
+            if (ops.len >= 1) gs.horizontal_scale = ops[0].asNumber() / 100.0;
+        } else if (std.mem.eql(u8, op, "TL")) {
+            if (ops.len >= 1) gs.leading = ops[0].asNumber();
+        } else if (std.mem.eql(u8, op, "Ts")) {
+            if (ops.len >= 1) gs.rise = ops[0].asNumber();
+        } else if (std.mem.eql(u8, op, "Td") or std.mem.eql(u8, op, "TD")) {
+            if (ops.len >= 2) {
+                const tx = ops[0].asNumber();
+                const ty = ops[1].asNumber();
+                if (op[1] == 'D') gs.leading = -ty;
+                tlm = geometry.mul(geometry.translate(tx, ty), tlm);
+                tm = tlm;
+            }
+        } else if (std.mem.eql(u8, op, "Tm")) {
+            if (ops.len >= 6) {
+                tlm = matrixFrom(ops[ops.len - 6 ..]);
+                tm = tlm;
+            }
+        } else if (std.mem.eql(u8, op, "T*")) {
+            tlm = geometry.mul(geometry.translate(0, -gs.leading), tlm);
+            tm = tlm;
+        } else if (std.mem.eql(u8, op, "Tj")) {
+            if (ops.len >= 1) try showGlyphs(ops[0], &gs, &tm, collector);
+        } else if (std.mem.eql(u8, op, "TJ")) {
+            if (ops.len >= 1 and ops[0] == .array) {
+                for (ops[0].array) |item| switch (item) {
+                    .string, .hex_string => try showGlyphs(item, &gs, &tm, collector),
+                    .number => |n| {
+                        // Same rule as text extraction (writeTJArrayWithFont):
+                        // an adjustment past 0.1 em is a word space.
+                        if (n < -100) try collector.flush();
+                        const tx = -n / 1000.0 * gs.font_size * gs.horizontal_scale;
+                        tm = geometry.mul(geometry.translate(tx, 0), tm);
+                    },
+                    else => {},
+                };
+            }
+        } else if (std.mem.eql(u8, op, "'")) {
+            tlm = geometry.mul(geometry.translate(0, -gs.leading), tlm);
+            tm = tlm;
+            if (ops.len >= 1) try showGlyphs(ops[ops.len - 1], &gs, &tm, collector);
+        } else if (std.mem.eql(u8, op, "\"")) {
+            if (ops.len >= 3) {
+                gs.word_spacing = ops[0].asNumber();
+                gs.char_spacing = ops[1].asNumber();
+                tlm = geometry.mul(geometry.translate(0, -gs.leading), tlm);
+                tm = tlm;
+                try showGlyphs(ops[2], &gs, &tm, collector);
+            }
+        } else if (std.mem.eql(u8, op, "Do")) {
+            if (ops.len >= 1 and ops[0] == .name) {
+                try collectFormGlyphs(ops[0].name, resources, ctx, &gs, collector);
+            }
+        }
+    }
+    try collector.flush();
+}
+
+fn matrixFrom(ops: []const interpreter.Operand) geometry.Matrix {
+    return .{ ops[0].asNumber(), ops[1].asNumber(), ops[2].asNumber(), ops[3].asNumber(), ops[4].asNumber(), ops[5].asNumber() };
+}
+
+/// Shows one string: one GlyphBox per glyph, advancing the text matrix.
+fn showGlyphs(
+    operand: interpreter.Operand,
+    gs: *const GlyphState,
+    tm: *geometry.Matrix,
+    collector: *geometry.WordCollector,
+) !void {
+    const data = switch (operand) {
+        .string => |s| s,
+        .hex_string => |s| s,
+        else => return,
+    };
+    const font = gs.font orelse {
+        // No font: advance by an average width so later text stays placed.
+        const adv = 0.5 * gs.font_size * gs.horizontal_scale * @as(f64, @floatFromInt(data.len));
+        tm.* = geometry.mul(geometry.translate(adv, 0), tm.*);
+        return;
+    };
+    const fs = gs.font_size;
+    const th = gs.horizontal_scale;
+    const fm = font.font_matrix;
+    // Vertical extent of a glyph in text space (1 = font size for ordinary
+    // fonts). Type 3 glyph space is arbitrary and may be flipped, so its
+    // FontBBox is mapped through the signed FontMatrix and not clamped.
+    var lo: f64 = undefined;
+    var hi: f64 = undefined;
+    // Height of one em in text space (scales the word-merge tolerance).
+    var em_text: f64 = 1;
+    if (font.is_type3) {
+        const a = font.metrics.ascender * fm[3];
+        const d = font.metrics.descender * fm[3];
+        lo = @min(a, d);
+        hi = @max(a, d);
+        if (!(hi - lo > 0)) {
+            // No usable FontBBox: assume a glyph about as tall as it is wide.
+            lo = -0.2 * @abs(fm[3]) * 1000;
+            hi = 0.8 * @abs(fm[3]) * 1000;
+            if (fm[3] < 0) {
+                const t = lo;
+                lo = -hi;
+                hi = -t;
+            }
+        }
+        em_text = hi - lo;
+    } else {
+        hi = font.metrics.ascender * @abs(fm[3]);
+        lo = font.metrics.descender * @abs(fm[3]);
+        if (!(hi > 0.3 and hi < 1.5)) hi = 0.8;
+        if (!(lo < 0 and lo > -0.6)) lo = -0.2;
+    }
+
+    var i: usize = 0;
+    var guard: usize = 0;
+    while (font.nextGlyph(data, i)) |g| {
+        i += g.bytes;
+        guard += 1;
+        if (guard > 1_000_000) break;
+        const w0 = g.width * fm[0];
+        const trm = geometry.mul(geometry.mul(.{ fs * th, 0, 0, fs, 0, gs.rise }, tm.*), gs.ctm);
+        const o = geometry.apply(trm, 0, 0);
+        const up = geometry.apply(trm, 0, em_text);
+        const em = @sqrt((up[0] - o[0]) * (up[0] - o[0]) + (up[1] - o[1]) * (up[1] - o[1]));
+        try collector.addGlyph(.{
+            .box = geometry.boxOf(trm, 0, lo, w0, hi),
+            .start = o,
+            // Letter spacing (Tc) keeps glyphs in the same word, so the
+            // adjacency end point includes it; the box does not.
+            .end = geometry.apply(trm, w0 + (if (fs != 0) gs.char_spacing / fs else 0), 0),
+            .em = em,
+            .text = g.text(),
+        });
+        const spacing = gs.char_spacing + (if (g.is_space_code) gs.word_spacing else 0);
+        const tx = (w0 * fs + spacing) * th;
+        tm.* = geometry.mul(geometry.translate(tx, 0), tm.*);
+    }
+}
+
+/// Runs a Form XObject's content with its /Matrix applied.
+fn collectFormGlyphs(
+    xobject_name: []const u8,
+    resources: ?Object.Dict,
+    ctx: *const ExtractionContext,
+    gs: *const GlyphState,
+    collector: *geometry.WordCollector,
+) anyerror!void {
+    if (ctx.depth >= ExtractionContext.MAX_DEPTH) return;
+    const res = resources orelse return;
+    const xobjects_obj = res.get("XObject") orelse return;
+    const xobjects = switch (xobjects_obj) {
+        .dict => |d| d,
+        .reference => |ref| blk: {
+            const resolved = pagetree.resolveRef(ctx.parse_allocator, ctx.data, ctx.xref_table, ref, @constCast(ctx.object_cache)) catch return;
+            break :blk switch (resolved) {
+                .dict => |d| d,
+                else => return,
+            };
+        },
+        else => return,
+    };
+    const xobj = xobjects.get(xobject_name) orelse return;
+    const form = switch (xobj) {
+        .stream => |st| st,
+        .reference => |ref| blk: {
+            const resolved = pagetree.resolveRef(ctx.parse_allocator, ctx.data, ctx.xref_table, ref, @constCast(ctx.object_cache)) catch return;
+            break :blk switch (resolved) {
+                .stream => |st| st,
+                else => return,
+            };
+        },
+        else => return,
+    };
+    const subtype = form.dict.getName("Subtype") orelse return;
+    if (!std.mem.eql(u8, subtype, "Form")) return;
+
+    const form_key = @intFromPtr(form.data.ptr);
+    const form_content = if (ctx.forms.get(form_key)) |cached|
+        cached orelse return
+    else blk: {
+        const filter = form.dict.get("Filter");
+        const params = form.dict.get("DecodeParms");
+        const decoded = decompress.decompressStreamLimited(ctx.scratch_allocator, form.data, filter, params, ctx.budget.remaining) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            try ctx.forms.put(ctx.scratch_allocator, form_key, null);
+            return;
+        };
+        _ = ctx.budget.take(decoded.len);
+        try ctx.forms.put(ctx.scratch_allocator, form_key, decoded);
+        break :blk decoded;
+    };
+    if (!ctx.budget.takeWork(form_content.len)) return;
+
+    var child_state = gs.*;
+    if (form.dict.getArray("Matrix")) |m| {
+        if (m.len == 6) {
+            var mat: geometry.Matrix = undefined;
+            for (m, 0..) |v, idx| mat[idx] = switch (v) {
+                .integer => |n| @floatFromInt(n),
+                .real => |r| r,
+                else => if (idx == 0 or idx == 3) 1 else 0,
+            };
+            child_state.ctm = geometry.mul(mat, gs.ctm);
+        }
+    }
+    const child_ctx = ExtractionContext{
+        .parse_allocator = ctx.parse_allocator,
+        .scratch_allocator = ctx.scratch_allocator,
+        .data = ctx.data,
+        .xref_table = ctx.xref_table,
+        .object_cache = ctx.object_cache,
+        .font_cache = ctx.font_cache,
+        .page_num = ctx.page_num,
+        .depth = ctx.depth + 1,
+        .budget = ctx.budget,
+        .forms = ctx.forms,
+    };
+    const form_resources = form.dict.getDict("Resources") orelse resources;
+    collectGlyphs(form_content, form_resources, &child_ctx, &child_state, collector) catch |err| {
+        if (err == error.OutOfMemory) return err;
+    };
+}
+
 /// Handle Do operator - extract text from Form XObjects
 fn handleDoOperator(
     xobject_name: []const u8,
@@ -2309,6 +2689,8 @@ fn handleDoOperator(
         try ctx.forms.put(ctx.scratch_allocator, form_key, decoded);
         break :blk decoded;
     };
+
+    if (!ctx.budget.takeWork(form_content.len)) return;
 
     // Get Form XObject's own resources (may inherit from parent)
     const form_resources = xobj_resolved.dict.getDict("Resources") orelse resources;
@@ -2638,4 +3020,59 @@ test "constructor failures clean up initialized state and owned data" {
         error.InvalidPdfHeader,
         Document.openFromMemoryOwnedAlloc(allocator, aligned_data, ErrorConfig.strict()),
     );
+}
+
+test {
+    _ = geometry;
+    _ = @import("std14_metrics.zig");
+}
+
+test "extractWords measures base-14 glyphs and splits on spaces" {
+    const allocator = std.testing.allocator;
+    const testpdf = @import("testpdf.zig");
+    const pdf_data = try testpdf.generateMinimalPdf(allocator, "Hello World");
+    defer allocator.free(pdf_data);
+    const doc = try Document.openFromMemory(allocator, pdf_data, ErrorConfig.default());
+    defer doc.close();
+
+    const words = try doc.extractWords(0, allocator);
+    defer geometry.freeWords(allocator, words);
+    try std.testing.expectEqual(@as(usize, 2), words.len);
+    try std.testing.expectEqualStrings("Hello", words[0].text);
+    try std.testing.expectEqualStrings("World", words[1].text);
+    // Helvetica 12 pt at x=100: H e l l o = 722+556+222+222+556 units.
+    try std.testing.expectApproxEqAbs(@as(f64, 100), words[0].x0, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f64, 100 + 2.278 * 12), words[0].x1, 0.01);
+    // Space (278) then "World" starts.
+    try std.testing.expectApproxEqAbs(@as(f64, 100 + (2.278 + 0.278) * 12), words[1].x0, 0.01);
+    // Line box from ascent/descent around the 700 baseline.
+    try std.testing.expect(words[0].y0 < 700 and words[0].y1 > 708);
+    try std.testing.expectApproxEqAbs(@as(f64, 12), words[0].font_size, 0.01);
+
+    const g = doc.getPageGeometry(0).?;
+    try std.testing.expectEqual(@as(i32, 0), g.rotation);
+    try std.testing.expectApproxEqAbs(@as(f64, 612), g.media_box[2], 0.01);
+}
+
+test "form work budget stops exponential form recursion" {
+    var b = DecompressBudget{ .remaining = 100, .work_remaining = 10 };
+    try std.testing.expect(b.takeWork(6));
+    try std.testing.expect(!b.takeWork(6));
+    try std.testing.expect(b.takeWork(4));
+}
+
+test "extractWords applies TJ kerning and breaks words on large TJ gaps" {
+    const allocator = std.testing.allocator;
+    const testpdf = @import("testpdf.zig");
+    const pdf_data = try testpdf.generateTJPdf(allocator);
+    defer allocator.free(pdf_data);
+    const doc = try Document.openFromMemory(allocator, pdf_data, ErrorConfig.default());
+    defer doc.close();
+    const words = try doc.extractWords(0, allocator);
+    defer geometry.freeWords(allocator, words);
+    try std.testing.expect(words.len >= 2);
+    for (words[1..], 0..) |w, i| {
+        // Words on one line never overlap and are in order.
+        if (@abs(w.y0 - words[i].y0) < 1) try std.testing.expect(w.x0 >= words[i].x1 - 0.01);
+    }
 }

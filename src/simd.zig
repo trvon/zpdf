@@ -281,9 +281,17 @@ pub fn parseFloat(data: []const u8) ?struct { value: f64, consumed: usize } {
     var has_int = false;
     var has_frac = false;
 
-    // Integer part
+    // Integer part. Digits past 18 cannot fit an i64; they still count
+    // toward the magnitude so the value saturates instead of trapping.
+    var int_scale: f64 = 1;
+    var int_digits: u32 = 0;
     while (i < data.len and data[i] >= '0' and data[i] <= '9') : (i += 1) {
-        int_part = int_part * 10 + (data[i] - '0');
+        if (int_digits < 18) {
+            int_part = int_part * 10 + (data[i] - '0');
+            int_digits += 1;
+        } else {
+            int_scale *= 10;
+        }
         has_int = true;
     }
 
@@ -291,18 +299,20 @@ pub fn parseFloat(data: []const u8) ?struct { value: f64, consumed: usize } {
     if (i < data.len and data[i] == '.') {
         i += 1;
 
-        // Fractional part
+        // Fractional part. Digits past 18 are below f64 precision; skip them.
         while (i < data.len and data[i] >= '0' and data[i] <= '9') : (i += 1) {
-            frac_part = frac_part * 10 + (data[i] - '0');
-            frac_digits += 1;
+            if (frac_digits < 18) {
+                frac_part = frac_part * 10 + (data[i] - '0');
+                frac_digits += 1;
+            }
             has_frac = true;
         }
     }
 
     if (!has_int and !has_frac) return null;
 
-    var value: f64 = @floatFromInt(int_part);
-    if (frac_digits > 0) {
+    var value: f64 = @as(f64, @floatFromInt(int_part)) * int_scale;
+    if (frac_digits > 0 and int_scale == 1) {
         const divisor = std.math.pow(f64, 10.0, @floatFromInt(frac_digits));
         value += @as(f64, @floatFromInt(frac_part)) / divisor;
     }
@@ -573,4 +583,14 @@ test "findAllSubstrings" {
     try std.testing.expectEqual(@as(usize, 15), iter.next().?);
     try std.testing.expectEqual(@as(usize, 28), iter.next().?);
     try std.testing.expect(iter.next() == null);
+}
+
+test "parseFloat saturates long digit runs without overflow" {
+    const long_frac = "0.12345678901234567890123456789";
+    const r = parseFloat(long_frac).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 0.123456789012345678), r.value, 1e-15);
+    try std.testing.expectEqual(long_frac.len, r.consumed);
+    const long_int = "123456789012345678901234567890";
+    const n = parseFloat(long_int).?;
+    try std.testing.expectApproxEqRel(@as(f64, 1.2345678901234568e29), n.value, 1e-12);
 }
