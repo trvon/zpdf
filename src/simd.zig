@@ -319,7 +319,7 @@ pub fn parseFloat(data: []const u8) ?ParsedFloat {
     if (i < data.len and data[i] == '.') {
         i += 1;
 
-        // Fractional part
+        // Fractional part. Digits past 18 are below f64 precision; skip them.
         while (i < data.len and data[i] >= '0' and data[i] <= '9') : (i += 1) {
             if (frac_digits == max_fast_digits) return parseFloatLong(data);
             frac_part = frac_part * 10 + (data[i] - '0');
@@ -852,4 +852,14 @@ test "findAllSubstrings" {
     try std.testing.expectEqual(@as(usize, 15), iter.next().?);
     try std.testing.expectEqual(@as(usize, 28), iter.next().?);
     try std.testing.expect(iter.next() == null);
+}
+
+test "parseFloat saturates long digit runs without overflow" {
+    const long_frac = "0.12345678901234567890123456789";
+    const r = parseFloat(long_frac).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 0.123456789012345678), r.value, 1e-15);
+    try std.testing.expectEqual(long_frac.len, r.consumed);
+    const long_int = "123456789012345678901234567890";
+    const n = parseFloat(long_int).?;
+    try std.testing.expectApproxEqRel(@as(f64, 1.2345678901234568e29), n.value, 1e-12);
 }

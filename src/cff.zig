@@ -296,7 +296,8 @@ const Index = struct {
         const end = cursor.readOffSize(self.off_size);
 
         // Offsets are relative to byte preceding data array. So offset 1 means start of data.
-        // real_start = data_offset + start - 1
+        // real_start = data_offset + start - 1; offsets are 1-based, so 0 is malformed.
+        if (start == 0 or end == 0) return &[_]u8{};
         const real_start = self.data_offset + start - 1;
         const real_end = self.data_offset + end - 1;
 
@@ -447,6 +448,36 @@ const DictParser = struct {
 // ============================================================================
 // TESTS
 // ============================================================================
+
+test "CFF parser rejects malformed indexes without trapping" {
+    // Header (1.0, hdrSize 4) then a Name INDEX with count 65535 and a bad
+    // offSize, then one with offSize 1 and a zero last offset.
+    const bad_off_size = [_]u8{ 1, 0, 4, 1, 0xFF, 0xFF, 9 };
+    if (CffParser.init(std.testing.allocator, &bad_off_size)) |p| {
+        var parsed = p;
+        parsed.deinit();
+        return error.TestExpectedError;
+    } else |_| {}
+    const zero_offset = [_]u8{ 1, 0, 4, 1, 0, 1, 1, 0, 0 };
+    if (CffParser.init(std.testing.allocator, &zero_offset)) |p| {
+        var parsed = p;
+        parsed.deinit();
+        return error.TestExpectedError;
+    } else |_| {}
+    // Huge count with too little data.
+    const huge = [_]u8{ 1, 0, 4, 1, 0xFF, 0xFF, 4, 0, 0, 0, 1 };
+    if (CffParser.init(std.testing.allocator, &huge)) |p| {
+        var parsed = p;
+        parsed.deinit();
+        return error.TestExpectedError;
+    } else |_| {}
+}
+
+test "DictParser clamps out-of-range reals" {
+    // 9E20: nibbles 9, B('E'), 2, 0, F
+    var p = DictParser{ .data = &[_]u8{ 0x1E, 0x9B, 0x20, 0xFF }, .pos = 0 };
+    try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), try p.readNumber());
+}
 
 test "DictParser decodes CFF real number nibbles" {
     // Encode 3.14: nibbles 3, A('.'), 1, 4, F(end)

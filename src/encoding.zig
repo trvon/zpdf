@@ -11,6 +11,7 @@
 //! CID fonts use CIDToGIDMap instead
 
 const std = @import("std");
+const std14 = @import("std14_metrics.zig");
 const compat = @import("compat.zig");
 const parser = @import("parser.zig");
 const decompress = @import("decompress.zig");
@@ -180,6 +181,17 @@ pub const FontEncoding = struct {
     metrics: FontMetrics,
     /// Glyph widths
     widths: GlyphWidths,
+    /// True when the font dictionary supplied /Widths (simple) or /W (CID).
+    has_widths: bool = false,
+    /// Glyph space to text space. 1/1000 em except for Type 3 fonts.
+    font_matrix: [6]f64 = .{ 0.001, 0, 0, 0.001, 0, 0 },
+    /// Composite (Type0 / CIDFont) font: widths come from /W, codes are CIDs.
+    /// Unlike is_cid, a ToUnicode map does not set this.
+    is_composite: bool = false,
+    /// Type 3 font: glyph space and metrics come from /FontMatrix and /FontBBox.
+    is_type3: bool = false,
+    /// Standard 14 family when the font has no /Widths of its own.
+    std14_family: ?std14.Family = null,
     /// CID system info (for CID fonts)
     cid_system_info: CIDSystemInfo,
     /// CID to GID mapping (for CIDFontType2)
@@ -246,6 +258,87 @@ pub const FontEncoding = struct {
     }
 
     /// Decode a string to Unicode using this encoding
+    /// One shown glyph: its code, text and advance.
+    pub const Glyph = struct {
+        /// Character code as read from the string.
+        code: u32,
+        /// Bytes of the string this glyph used.
+        bytes: u8,
+        /// UTF-8 text (empty when unmapped; several chars for ligatures).
+        text_buf: [32]u8 = undefined,
+        text_len: u8 = 0,
+        /// Horizontal advance in glyph space (scale by font_matrix[0]).
+        width: f64,
+        /// Single-byte code 32: word spacing (Tw) applies to it.
+        is_space_code: bool,
+
+        pub fn text(self: *const Glyph) []const u8 {
+            return self.text_buf[0..self.text_len];
+        }
+    };
+
+    const GlyphTextWriter = struct {
+        glyph: *Glyph,
+        pub fn writeAll(self: GlyphTextWriter, bytes: []const u8) !void {
+            const room = self.glyph.text_buf.len - self.glyph.text_len;
+            const n = @min(room, bytes.len);
+            @memcpy(self.glyph.text_buf[self.glyph.text_len..][0..n], bytes[0..n]);
+            self.glyph.text_len += @intCast(n);
+        }
+        pub fn writeByte(self: GlyphTextWriter, byte: u8) !void {
+            try self.writeAll(&[_]u8{byte});
+        }
+    };
+
+    /// Reads the glyph at data[i..]. Returns null at the end of data.
+    pub fn nextGlyph(self: *const FontEncoding, data: []const u8, i: usize) ?Glyph {
+        if (i >= data.len) return null;
+        const code = self.readCharCode(data[i..]) orelse return null;
+        var g = Glyph{
+            .code = code.value,
+            .bytes = code.bytes_consumed,
+            .width = 0,
+            .is_space_code = code.bytes_consumed == 1 and code.value == 32,
+        };
+        const w = GlyphTextWriter{ .glyph = &g };
+        const slice = data[i .. i + code.bytes_consumed];
+        if (self.is_cid) {
+            self.decodeCID(slice, w) catch {};
+        } else {
+            self.decodeSimple(slice, w) catch {};
+        }
+        // decodeSimple writes ' ' for unmapped codes; keep real spaces only.
+        if (g.text_len == 1 and g.text_buf[0] == ' ' and !g.is_space_code and !self.is_cid) {
+            const cp = self.codepoint_map[@intCast(code.value & 0xFF)];
+            if (cp != ' ') g.text_len = 0;
+        }
+        g.width = self.glyphWidth(code.value, g.text());
+        return g;
+    }
+
+    /// Advance width in glyph space for a character code.
+    pub fn glyphWidth(self: *const FontEncoding, code: u32, text_utf8: []const u8) f64 {
+        if (self.is_composite) {
+            return self.widths.getCIDWidth(code);
+        }
+        const byte: u8 = @intCast(code & 0xFF);
+        if (self.has_widths) {
+            if (byte >= self.widths.first_char and byte <= self.widths.last_char) {
+                return self.widths.simple_widths[byte];
+            }
+            return self.metrics.missing_width;
+        }
+        if (self.std14_family) |family| {
+            const view = std.unicode.Utf8View.init(text_utf8) catch return 500;
+            var it = view.iterator();
+            if (it.nextCodepoint()) |cp| {
+                if (std14.width(family, cp)) |w| return w;
+            }
+            return if (family == .courier) 600 else 500;
+        }
+        return if (self.metrics.missing_width > 0) self.metrics.missing_width else 500;
+    }
+
     pub fn decode(self: *const FontEncoding, data: []const u8, writer: anytype) !void {
         if (self.is_cid) {
             // For CID fonts, use CID decoding even without CMap ranges
@@ -431,6 +524,7 @@ pub fn parseFontEncoding(
     // For Type0 (composite) fonts, check DescendantFonts
     if (is_type0) {
         encoding.is_cid = true;
+        encoding.is_composite = true;
         encoding.bytes_per_char = 2;
 
         // Parse CMap encoding for Type0 fonts
@@ -476,18 +570,20 @@ pub fn parseFontEncoding(
         }
     }
 
-    // Check for ToUnicode CMap (highest priority for all fonts)
+    // Check for ToUnicode CMap (highest priority for all fonts). Metrics and
+    // widths are still parsed below: text geometry needs them.
+    var has_tounicode = false;
     if (font_dict.get("ToUnicode")) |tounicode| {
         const resolved = resolve_fn(resolve_ctx, tounicode);
         if (resolved == .stream) {
             try parseToUnicodeCMap(allocator, resolved.stream, &encoding);
-            return encoding;
+            has_tounicode = true;
         }
     }
 
     // For non-Type0 fonts, check standard Encoding
     if (!is_type0) {
-        if (font_dict.get("Encoding")) |enc| {
+        if (!has_tounicode) if (font_dict.get("Encoding")) |enc| {
             const resolved = resolve_fn(resolve_ctx, enc);
 
             switch (resolved) {
@@ -506,7 +602,7 @@ pub fn parseFontEncoding(
                 },
                 else => {},
             }
-        }
+        };
 
         // Check if it's a CID font type directly (rare without Type0 wrapper)
         if (subtype) |st| {
@@ -514,13 +610,54 @@ pub fn parseFontEncoding(
                 std.mem.eql(u8, st, "CIDFontType2"))
             {
                 encoding.is_cid = true;
+                encoding.is_composite = true;
                 encoding.bytes_per_char = 2;
             }
         }
     }
 
     // Parse FontDescriptor for metrics
-    try parseFontDescriptor(font_dict, resolve_fn, resolve_ctx, &encoding);
+    try parseFontDescriptor(font_dict, resolve_fn, resolve_ctx, &encoding, !has_tounicode);
+
+    // Type 3 glyph space is given by /FontMatrix.
+    if (subtype) |st| {
+        if (std.mem.eql(u8, st, "Type3")) {
+            encoding.is_type3 = true;
+            if (font_dict.get("FontMatrix")) |fm_obj| {
+                const fm = resolve_fn(resolve_ctx, fm_obj);
+                if (fm == .array and fm.array.len == 6) {
+                    var m: [6]f64 = undefined;
+                    var ok = true;
+                    for (fm.array, 0..) |v, i| {
+                        m[i] = getNumber(v) orelse blk: {
+                            ok = false;
+                            break :blk 0;
+                        };
+                    }
+                    if (ok and m[0] != 0 and m[3] != 0) encoding.font_matrix = m;
+                }
+            }
+            // Type 3 FontBBox is in glyph space; use it for ascent/descent.
+            if (font_dict.get("FontBBox")) |bb_obj| {
+                const bb = resolve_fn(resolve_ctx, bb_obj);
+                if (bb == .array and bb.array.len == 4) {
+                    const lly = getNumber(bb.array[1]) orelse 0;
+                    const ury = getNumber(bb.array[3]) orelse 0;
+                    if (ury > lly) {
+                        encoding.metrics.ascender = ury;
+                        encoding.metrics.descender = lly;
+                    } else {
+                        // Empty FontBBox (common in dvips output): unknown.
+                        encoding.metrics.ascender = 0;
+                        encoding.metrics.descender = 0;
+                    }
+                }
+            }
+        }
+    }
+    if (font_dict.getName("BaseFont")) |base| {
+        encoding.std14_family = std14.familyFor(base);
+    }
 
     // Parse glyph widths
     try parseWidths(allocator, font_dict, resolve_fn, resolve_ctx, &encoding);
@@ -532,7 +669,7 @@ pub fn parseFontEncoding(
                 const cid_font_obj = resolve_fn(resolve_ctx, descendants[0]);
                 if (cid_font_obj == .dict) {
                     try parseCIDWidths(allocator, cid_font_obj.dict, resolve_fn, resolve_ctx, &encoding);
-                    try parseFontDescriptor(cid_font_obj.dict, resolve_fn, resolve_ctx, &encoding);
+                    try parseFontDescriptor(cid_font_obj.dict, resolve_fn, resolve_ctx, &encoding, !has_tounicode);
                 }
             }
         }
@@ -542,7 +679,10 @@ pub fn parseFontEncoding(
 }
 
 /// Parse FontDescriptor for font metrics
-fn parseFontDescriptor(font_dict: Object.Dict, resolve_fn: *const fn (ctx: *const anyopaque, Object) Object, resolve_ctx: *const anyopaque, encoding: *FontEncoding) !void {
+/// `parse_program` loads an embedded CFF program for glyph-name decoding. It
+/// is off when a ToUnicode map exists: that map decides the text, and codes it
+/// leaves out are not glyph ids in a simple font.
+fn parseFontDescriptor(font_dict: Object.Dict, resolve_fn: *const fn (ctx: *const anyopaque, Object) Object, resolve_ctx: *const anyopaque, encoding: *FontEncoding, parse_program: bool) !void {
     const fd_obj = font_dict.get("FontDescriptor") orelse return;
     const resolved = resolve_fn(resolve_ctx, fd_obj);
     if (resolved != .dict) return;
@@ -569,6 +709,7 @@ fn parseFontDescriptor(font_dict: Object.Dict, resolve_fn: *const fn (ctx: *cons
     }
 
     // Parse FontFile3 (CFF)
+    if (!parse_program) return;
     if (fd.get("FontFile3")) |ff3_obj| {
         const resolved_ff3 = resolve_fn(resolve_ctx, ff3_obj);
         if (resolved_ff3 == .stream) {
@@ -602,8 +743,6 @@ fn parseFontDescriptor(font_dict: Object.Dict, resolve_fn: *const fn (ctx: *cons
 /// Parse /Widths array for simple fonts
 fn parseWidths(allocator: std.mem.Allocator, font_dict: Object.Dict, resolve_fn: *const fn (ctx: *const anyopaque, Object) Object, resolve_ctx: *const anyopaque, encoding: *FontEncoding) !void {
     _ = allocator;
-    _ = resolve_ctx;
-    _ = resolve_fn;
 
     // Get FirstChar and LastChar
     const first_char: u16 = if (font_dict.getNumber("FirstChar")) |v|
@@ -618,8 +757,11 @@ fn parseWidths(allocator: std.mem.Allocator, font_dict: Object.Dict, resolve_fn:
     encoding.widths.first_char = first_char;
     encoding.widths.last_char = last_char;
 
-    // Parse Widths array
-    if (font_dict.getArray("Widths")) |widths_arr| {
+    // Parse Widths array (may be an indirect object)
+    const widths_obj = if (font_dict.get("Widths")) |w| resolve_fn(resolve_ctx, w) else Object{ .null = {} };
+    if (widths_obj == .array) {
+        const widths_arr = widths_obj.array;
+        encoding.has_widths = true;
         for (widths_arr, 0..) |w, i| {
             const char_code = first_char + @as(u16, @intCast(i));
             if (char_code > 255) break;
@@ -633,16 +775,17 @@ fn parseWidths(allocator: std.mem.Allocator, font_dict: Object.Dict, resolve_fn:
 
 /// Parse /W and /DW for CID fonts
 fn parseCIDWidths(allocator: std.mem.Allocator, cid_font: Object.Dict, resolve_fn: *const fn (ctx: *const anyopaque, Object) Object, resolve_ctx: *const anyopaque, encoding: *FontEncoding) !void {
-    _ = resolve_ctx;
-    _ = resolve_fn;
 
     // Default width
     if (cid_font.getNumber("DW")) |dw| {
         encoding.widths.default_width = dw;
     }
 
-    // Width array /W
-    const w_arr = cid_font.getArray("W") orelse return;
+    // Width array /W (may be an indirect object)
+    const w_obj = if (cid_font.get("W")) |w| resolve_fn(resolve_ctx, w) else return;
+    if (w_obj != .array) return;
+    const w_arr = w_obj.array;
+    encoding.has_widths = true;
 
     var cid_widths: std.ArrayList(GlyphWidths.CIDWidthEntry) = .empty;
     errdefer cid_widths.deinit(allocator);
