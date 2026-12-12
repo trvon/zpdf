@@ -507,7 +507,7 @@ pub const Parser = struct {
 
                 // Verify both are non-negative integers
                 const num = switch (first) {
-                    .integer => |i| if (i >= 0) @as(u32, @intCast(i)) else {
+                    .integer => |i| std.math.cast(u32, i) orelse {
                         self.pos = after_first;
                         return first;
                     },
@@ -730,6 +730,12 @@ test "parse reference" {
 
     try std.testing.expectEqual(@as(u32, 10), obj.reference.num);
     try std.testing.expectEqual(@as(u16, 0), obj.reference.gen);
+}
+
+test "object number past u32 is not a reference" {
+    var parser = Parser.init(std.testing.allocator, "4294967296 0 R");
+    const obj = try parser.parseObject();
+    try std.testing.expectEqual(@as(i64, 4294967296), obj.integer);
 }
 
 test "parse complex object" {

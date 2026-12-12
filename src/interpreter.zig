@@ -518,55 +518,59 @@ pub const ContentLexer = struct {
     }
 
     pub fn next(self: *ContentLexer) !?Token {
-        self.skipWhitespaceAndComments();
+        // Skipped bytes loop here instead of recursing: a long run of them
+        // (e.g. ">>>>") overflowed the stack.
+        while (true) {
+            self.skipWhitespaceAndComments();
 
-        if (self.pos >= self.data.len) return null;
+            if (self.pos >= self.data.len) return null;
 
-        const c = self.data[self.pos];
+            const c = self.data[self.pos];
 
-        // String literal
-        if (c == '(') return Token{ .string = self.scanString() };
+            // String literal
+            if (c == '(') return Token{ .string = self.scanString() };
 
-        // Hex string
-        if (c == '<') {
-            if (self.pos + 1 < self.data.len and self.data[self.pos + 1] == '<') {
-                // Dictionary start - skip for content streams (inline images)
-                self.pos += 2;
-                return self.next();
+            // Hex string
+            if (c == '<') {
+                if (self.pos + 1 < self.data.len and self.data[self.pos + 1] == '<') {
+                    // Dictionary start - skip for content streams (inline images)
+                    self.pos += 2;
+                    continue;
+                }
+                return Token{ .hex_string = self.scanHexString() };
             }
-            return Token{ .hex_string = self.scanHexString() };
-        }
 
-        // Name
-        if (c == '/') return Token{ .name = self.scanName() };
+            // Name
+            if (c == '/') return Token{ .name = self.scanName() };
 
-        // Array
-        if (c == '[') return Token{ .array = self.scanArray() };
+            // Array
+            if (c == '[') return Token{ .array = self.scanArray() };
 
-        // End markers
-        if (c == ']' or c == '>') {
+            // End markers
+            if (c == ']' or c == '>') {
+                self.pos += 1;
+                continue;
+            }
+
+            // Number
+            if (c == '-' or c == '+' or c == '.' or (c >= '0' and c <= '9')) {
+                return Token{ .number = self.scanNumber() };
+            }
+
+            // Operator (identifier)
+            if (isAlpha(c) or c == '\'' or c == '"' or c == '*') {
+                const op = self.scanOperator();
+                if (std.mem.eql(u8, op, "BI")) {
+                    self.skipInlineImage();
+                    continue;
+                }
+                return Token{ .operator = op };
+            }
+
+            // Unknown - skip
             self.pos += 1;
-            return self.next();
+            continue;
         }
-
-        // Number
-        if (c == '-' or c == '+' or c == '.' or (c >= '0' and c <= '9')) {
-            return Token{ .number = self.scanNumber() };
-        }
-
-        // Operator (identifier)
-        if (isAlpha(c) or c == '\'' or c == '"' or c == '*') {
-            const op = self.scanOperator();
-            if (std.mem.eql(u8, op, "BI")) {
-                self.skipInlineImage();
-                return self.next();
-            }
-            return Token{ .operator = op };
-        }
-
-        // Unknown - skip
-        self.pos += 1;
-        return self.next();
     }
 
     fn skipWhitespaceAndComments(self: *ContentLexer) void {
@@ -840,6 +844,23 @@ fn isAlpha(c: u8) bool {
 // ============================================================================
 // TESTS
 // ============================================================================
+
+test "lexer skips long runs of ignored bytes without recursion" {
+    // Fuzz input: a long run of '>' recursed once per byte in next() and
+    // overflowed the stack.
+    const allocator = std.testing.allocator;
+    const content = try allocator.alloc(u8, 4 << 20);
+    defer allocator.free(content);
+    @memset(content, '>');
+    @memcpy(content[content.len - 2 ..], "ET");
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var lexer = ContentLexer.init(arena.allocator(), content);
+    const tok = (try lexer.next()).?;
+    try std.testing.expectEqualStrings("ET", tok.operator);
+    try std.testing.expect((try lexer.next()) == null);
+}
 
 test "lexer basic tokens" {
     const content = "BT /F1 12 Tf (Hello) Tj ET";

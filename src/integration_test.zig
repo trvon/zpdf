@@ -1135,3 +1135,175 @@ test "page decompress limit applies to the bounds path" {
     defer zpdf.Document.freeTextSpans(allocator, none);
     try std.testing.expectEqual(@as(usize, 0), none.len);
 }
+
+/// Run every page extraction path over a one-page PDF built from `content`.
+/// Fuzz regressions: these must return (any result) without a panic.
+fn extractAllModes(content: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const pdf_data = try testpdf.generateContentPdf(allocator, content);
+    defer allocator.free(pdf_data);
+
+    const doc = try zpdf.Document.openFromMemory(allocator, pdf_data, zpdf.ErrorConfig.permissive());
+    defer doc.close();
+
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(allocator);
+    doc.extractText(0, compat.arrayListWriter(&output, allocator)) catch {};
+
+    if (doc.extractTextWithBounds(0, allocator)) |spans| {
+        zpdf.Document.freeTextSpans(allocator, spans);
+    } else |_| {}
+    if (doc.extractTextStructured(0, allocator)) |text| allocator.free(text) else |_| {}
+    if (doc.extractMarkdown(0, allocator)) |md| allocator.free(md) else |_| {}
+    if (doc.getPageImages(0, allocator)) |images| {
+        zpdf.Document.freeImages(allocator, images);
+    } else |_| {}
+}
+
+test "text operators with non-number operands do not crash" {
+    // Fuzz inputs: Tm/Td/TD/Tf/cm read operands as numbers while the lexer
+    // had produced a name, string, hex string or array (root.zig:2150, :2161).
+    try extractAllModes("BT /F1 /F1 Tf /a (b) Td (x) Tj ET");
+    try extractAllModes("BT /F1 12 Tf 1 0 0 1 /x (y) Tm (x) Tj ET");
+    try extractAllModes("BT /F1 12 Tf 1 0 0 1 <41> [1] Tm (x) Tj ET");
+    try extractAllModes("BT /F1 12 Tf [1] <41> TD (x) Tj ET");
+    try extractAllModes("/a /b (c) <44> [1] /f cm");
+}
+
+test "huge font size and position do not crash any extraction mode" {
+    const allocator = std.testing.allocator;
+    // A 400-digit number parses to +inf.
+    var huge: [400]u8 = undefined;
+    @memset(&huge, '9');
+
+    const content = try std.fmt.allocPrint(allocator, "BT /F1 {s} Tf {s} -{s} Td (x) Tj ET", .{ &huge, &huge, &huge });
+    defer allocator.free(content);
+    try extractAllModes(content);
+}
+
+test "object stream entries past u32 resolve to null" {
+    // Fuzz input (pagetree.zig:120): an object stream header pair with an
+    // object number above maxInt(u32) was @intCast to u32. An xref type 2
+    // entry naming an object stream past u32 had the same cast.
+    const pagetree = @import("pagetree.zig");
+    const xref = @import("xref.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const content = "4294967296 0 (x)";
+    const data = std.fmt.comptimePrint(
+        "1 0 obj\n<< /Type /ObjStm /N 1 /First 13 /Length {d} >>\nstream\n{s}\nendstream\nendobj\n",
+        .{ content.len, content },
+    );
+
+    var table = xref.XRefTable.init(allocator);
+    try table.entries.put(1, .{ .offset = 0, .gen_or_index = 0, .entry_type = .in_use });
+    try table.entries.put(2, .{ .offset = 1, .gen_or_index = 0, .entry_type = .compressed });
+    try table.entries.put(3, .{ .offset = 1 << 40, .gen_or_index = 0, .entry_type = .compressed });
+    var cache = std.AutoHashMap(u32, zpdf.Object).init(allocator);
+
+    const in_stream = try pagetree.resolveRef(allocator, data, &table, .{ .num = 2, .gen = 0 }, &cache);
+    try std.testing.expect(in_stream == .null);
+    const far_stream = try pagetree.resolveRef(allocator, data, &table, .{ .num = 3, .gen = 0 }, &cache);
+    try std.testing.expect(far_stream == .null);
+}
+
+test "page labels with negative /Nums keys or /St do not crash" {
+    const allocator = std.testing.allocator;
+    const pdf_data = try testpdf.generatePageLabelPdf(allocator);
+    defer allocator.free(pdf_data);
+    // Same length, so the xref offsets stay valid.
+    const from = "[0 << /S /r >> 2 << /S /D >>]";
+    const to = "[-1<< /S /r >> 2 << /St -9>>]";
+    const at = std.mem.indexOf(u8, pdf_data, from).?;
+    @memcpy(pdf_data[at..][0..to.len], to);
+
+    const doc = try zpdf.Document.openFromMemory(allocator, pdf_data, zpdf.ErrorConfig.permissive());
+    defer doc.close();
+    for (0..3) |page| {
+        if (doc.getPageLabel(allocator, page)) |label| allocator.free(label);
+    }
+}
+
+/// The C API, linked into this test binary through the export in capi.zig.
+const capi = struct {
+    const Document = opaque {};
+    extern fn zpdf_open_memory(data: [*]const u8, len: usize) ?*Document;
+    extern fn zpdf_close(handle: ?*Document) void;
+    extern fn zpdf_page_count(handle: ?*Document) c_int;
+    extern fn zpdf_extract_page(handle: ?*Document, page_num: c_int, out_len: *usize) ?[*]u8;
+    extern fn zpdf_free_buffer(ptr: ?[*]u8, len: usize) void;
+};
+
+comptime {
+    _ = @import("capi.zig");
+}
+
+test "C API extracts the same text from several threads at once" {
+    const allocator = std.testing.allocator;
+    const doc_count = 4;
+    const thread_count = 8;
+    const rounds = 25;
+
+    var pdfs: [doc_count][]u8 = undefined;
+    var built: usize = 0;
+    defer for (pdfs[0..built]) |pdf| allocator.free(pdf);
+    var expected: [doc_count][]u8 = undefined;
+    var expected_built: usize = 0;
+    defer for (expected[0..expected_built]) |text| allocator.free(text);
+
+    for (0..doc_count) |d| {
+        var pages: [3][]const u8 = undefined;
+        var page_bufs: [3][32]u8 = undefined;
+        for (0..3) |p| pages[p] = try std.fmt.bufPrint(&page_bufs[p], "Document {d} page {d}", .{ d, p });
+        pdfs[d] = try testpdf.generateMultiPagePdf(allocator, &pages);
+        built += 1;
+        expected[d] = try capiExtractAllPages(allocator, pdfs[d]);
+        expected_built += 1;
+        try std.testing.expect(std.mem.indexOf(u8, expected[d], pages[2]) != null);
+    }
+
+    const Worker = struct {
+        fn run(docs: *const [doc_count][]u8, want: *const [doc_count][]u8, first: usize, mismatches: *usize) void {
+            for (0..rounds) |r| {
+                const d = (first + r) % doc_count;
+                const got = capiExtractAllPages(std.testing.allocator, docs[d]) catch {
+                    mismatches.* += 1;
+                    continue;
+                };
+                defer std.testing.allocator.free(got);
+                if (!std.mem.eql(u8, got, want[d])) mismatches.* += 1;
+            }
+        }
+    };
+    var mismatches: [thread_count]usize = @splat(0);
+    {
+        // Join every worker started, also when a later spawn fails: they
+        // use this test's stack.
+        var threads: [thread_count]std.Thread = undefined;
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        while (started < thread_count) : (started += 1) {
+            threads[started] = try std.Thread.spawn(.{}, Worker.run, .{ &pdfs, &expected, started, &mismatches[started] });
+        }
+    }
+    for (mismatches) |m| try std.testing.expectEqual(@as(usize, 0), m);
+}
+
+/// Opens pdf through the C API and returns its pages' text joined by '\n'.
+fn capiExtractAllPages(allocator: std.mem.Allocator, pdf: []const u8) ![]u8 {
+    const handle = capi.zpdf_open_memory(pdf.ptr, pdf.len) orelse return error.OpenFailed;
+    defer capi.zpdf_close(handle);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    const pages: usize = @intCast(capi.zpdf_page_count(handle));
+    for (0..pages) |p| {
+        var len: usize = 0;
+        const text = capi.zpdf_extract_page(handle, @intCast(p), &len) orelse return error.ExtractFailed;
+        defer capi.zpdf_free_buffer(text, len);
+        try out.appendSlice(allocator, text[0..len]);
+        try out.append(allocator, '\n');
+    }
+    return out.toOwnedSlice(allocator);
+}

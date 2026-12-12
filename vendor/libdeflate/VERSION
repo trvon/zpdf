@@ -1,0 +1,6 @@
+libdeflate 1.27, https://github.com/ebiggers/libdeflate
+tag v1.27, commit d168ceba9e89e6db03f463dfb0b05e1cf5dd2cf3
+archive v1.27.tar.gz, sha256 ba2050017be82bac2b18b0bb0e27f1991fc2365cbe5ad5582e05371c617ab1cb
+
+Only the raw DEFLATE decompressor is vendored, unmodified, at the
+archive's paths. License: MIT, see COPYING.

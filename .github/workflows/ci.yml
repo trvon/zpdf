@@ -57,7 +57,8 @@ jobs:
 
   python:
     name: Python ${{ matrix.python-version }} bindings and wheel
-    runs-on: ubuntu-latest
+    # ubuntu-latest (26.04) has no Python 3.8 build; 24.04 still does.
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:

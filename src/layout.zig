@@ -143,8 +143,8 @@ pub fn sortGeometric(allocator: std.mem.Allocator, spans: []const TextSpan) ![]u
     std.mem.sort(TextSpan, sorted, line_threshold, struct {
         fn cmp(threshold: f64, a: TextSpan, b: TextSpan) bool {
             // Group into rows by Y coordinate
-            const a_row = @as(i64, @intFromFloat(a.y0 / threshold));
-            const b_row = @as(i64, @intFromFloat(b.y0 / threshold));
+            const a_row = std.math.lossyCast(i64, a.y0 / threshold);
+            const b_row = std.math.lossyCast(i64, b.y0 / threshold);
             if (a_row != b_row) return a_row > b_row; // Higher Y first (top of page)
             return a.x0 < b.x0; // Left to right within row
         }
@@ -227,8 +227,8 @@ pub fn analyzeLayout(allocator: std.mem.Allocator, spans: []const TextSpan, page
 
     std.mem.sort(TextSpan, sorted, line_threshold, struct {
         fn cmp(threshold: f64, a: TextSpan, b: TextSpan) bool {
-            const a_row = @as(i64, @intFromFloat(a.y0 / threshold));
-            const b_row = @as(i64, @intFromFloat(b.y0 / threshold));
+            const a_row = std.math.lossyCast(i64, a.y0 / threshold);
+            const b_row = std.math.lossyCast(i64, b.y0 / threshold);
             if (a_row != b_row) return a_row > b_row;
             return a.x0 < b.x0;
         }
