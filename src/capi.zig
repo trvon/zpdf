@@ -87,6 +87,16 @@ export fn zpdf_is_encrypted(handle: ?*ZpdfDocument) bool {
     return false;
 }
 
+/// True if the document is encrypted and could not be decrypted: it needs a
+/// password or uses an unsupported method. Its text would be wrong.
+export fn zpdf_is_locked(handle: ?*ZpdfDocument) bool {
+    if (handle) |h| {
+        const doc: *const zpdf.Document = @ptrCast(@alignCast(h));
+        return doc.isLocked();
+    }
+    return false;
+}
+
 export fn zpdf_extract_page(handle: ?*ZpdfDocument, page_num: c_int, out_len: *usize) ?[*]u8 {
     setError(.none);
     out_len.* = 0;

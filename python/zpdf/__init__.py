@@ -116,9 +116,15 @@ class Document:
 
     @property
     def is_encrypted(self) -> bool:
-        """Check if the PDF is encrypted. Encrypted PDFs cannot be extracted."""
+        """Check if the PDF is encrypted. Its text is readable unless is_locked."""
         self._check_open()
         return lib.zpdf_is_encrypted(self._handle)
+
+    @property
+    def is_locked(self) -> bool:
+        """Check if the PDF needs a password or an unsupported encryption."""
+        self._check_open()
+        return lib.zpdf_is_locked(self._handle)
 
     def get_page_info(self, page_num: int) -> PageInfo:
         self._check_open()

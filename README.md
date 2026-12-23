@@ -191,10 +191,11 @@ The default extraction path prioritizes complete text extraction:
 | FlateDecode, LZW, ASCII85/Hex | Yes | Yes | Yes |
 | JBIG2, JPEG2000 | No | Yes | Yes |
 | **Other** | | | |
-| Encrypted PDFs | No | Yes | Yes |
+| Encrypted PDFs | No password* | Yes | Yes |
 | Rendering | No | Yes | Yes |
 
-*\*CID fonts: Works when CMap is embedded directly.*
+*\*CID fonts: Works when CMap is embedded directly. Encrypted PDFs: RC4 and AES files
+that open without a password.*
 
 zpdf's span bounds use text positions plus an estimated width; they are not
 exact glyph or word bounds. Competitor capabilities refer to their public APIs

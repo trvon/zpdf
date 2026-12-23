@@ -242,6 +242,62 @@ test "isEncrypted returns true for encrypted PDF" {
     defer doc.close();
 
     try std.testing.expect(doc.isEncrypted());
+    try std.testing.expect(doc.isLocked());
+}
+
+test "encrypted PDFs that need no password" {
+    // Written and encrypted by pypdf 7.4.2.
+    const allocator = std.testing.allocator;
+    inline for (.{ "rc4_40", "rc4_128", "aes_128", "aes_256_r5", "aes_256_r6" }) |name| {
+        const doc = try zpdf.Document.openFromMemory(allocator, @embedFile("testdata/encrypted/" ++ name ++ ".pdf"), zpdf.ErrorConfig.strict());
+        defer doc.close();
+        try std.testing.expect(doc.isEncrypted());
+        try std.testing.expect(!doc.isLocked());
+
+        var output: std.ArrayList(u8) = .empty;
+        defer output.deinit(allocator);
+        try doc.extractText(0, compat.arrayListWriter(&output, allocator));
+        try std.testing.expect(std.mem.indexOf(u8, output.items, "Caf\u{e9} river ecology.") != null);
+    }
+}
+
+test "a PDF that needs a password is locked" {
+    const allocator = std.testing.allocator;
+    const data = @embedFile("testdata/encrypted/password.pdf");
+    try std.testing.expectError(error.EncryptedPdf, zpdf.Document.openFromMemory(allocator, data, zpdf.ErrorConfig.strict()));
+
+    const doc = try zpdf.Document.openFromMemory(allocator, data, zpdf.ErrorConfig.default());
+    defer doc.close();
+    try std.testing.expect(doc.isLocked());
+}
+
+test "damaged encrypted PDFs do not crash" {
+    const allocator = std.testing.allocator;
+    var random = std.Random.DefaultPrng.init(1);
+    inline for (.{ "rc4_40", "rc4_128", "aes_128", "aes_256_r5", "aes_256_r6" }) |name| {
+        const good = @embedFile("testdata/encrypted/" ++ name ++ ".pdf");
+        for (0..300) |_| {
+            const data = try allocator.dupe(u8, good);
+            defer allocator.free(data);
+            for (0..3) |_| data[random.random().uintLessThan(usize, data.len)] = random.random().int(u8);
+            const doc = zpdf.Document.openFromMemory(allocator, data, zpdf.ErrorConfig.default()) catch continue;
+            defer doc.close();
+            var output: std.ArrayList(u8) = .empty;
+            defer output.deinit(allocator);
+            if (doc.pageCount() > 0) doc.extractText(0, compat.arrayListWriter(&output, allocator)) catch continue;
+        }
+    }
+}
+
+test "an entry with an impossible generation is unused" {
+    const allocator = std.testing.allocator;
+    const good = try testpdf.generateMinimalPdf(allocator, "Still read");
+    defer allocator.free(good);
+    const data = try std.mem.replaceOwned(u8, allocator, good, "0000000000 65535 f", "0000000000 65536 n");
+    defer allocator.free(data);
+    const doc = try zpdf.Document.openFromMemory(allocator, data, zpdf.ErrorConfig.strict());
+    defer doc.close();
+    try std.testing.expectEqual(@as(usize, 1), doc.pageCount());
 }
 
 test "extract text from incremental PDF - gets updated content" {
