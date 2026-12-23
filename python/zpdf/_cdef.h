@@ -8,6 +8,7 @@ int zpdf_page_count(ZpdfDocument* doc);
 // Cap the bytes one page's extraction may decompress; 0 = unlimited (default).
 void zpdf_set_page_decompress_limit(ZpdfDocument* doc, size_t limit);
 bool zpdf_is_encrypted(ZpdfDocument* doc);
+bool zpdf_is_locked(ZpdfDocument* doc);
 // Thread-local error for pointer-returning extraction functions:
 // 0=none/empty, 1=invalid handle, 2=page not found, 3=extraction failed, 4=out of memory.
 int zpdf_last_error(void);

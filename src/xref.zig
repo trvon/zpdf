@@ -10,6 +10,7 @@ const std = @import("std");
 const parser = @import("parser.zig");
 const decompress = @import("decompress.zig");
 const simd = @import("simd.zig");
+const crypt = @import("crypt.zig");
 
 const Object = parser.Object;
 const ObjRef = parser.ObjRef;
@@ -34,6 +35,9 @@ pub const XRefTable = struct {
     trailer: Object.Dict,
     /// Allocator for HashMap internals
     allocator: std.mem.Allocator,
+    /// Set once an encrypted document is open; objects are decrypted as they
+    /// are resolved.
+    decryptor: ?crypt.Decryptor = null,
 
     pub fn init(allocator: std.mem.Allocator) XRefTable {
         return .{
@@ -223,7 +227,8 @@ fn parseXrefTable(
             if (pos < data.len and data[pos] == ' ') pos += 1;
 
             // Parse type (n or f)
-            const entry_type: XRefEntry.EntryType = if (pos < data.len and data[pos] == 'n')
+            // Some writers mark an unused object as in use, with generation 65536.
+            const entry_type: XRefEntry.EntryType = if (pos < data.len and data[pos] == 'n' and gen <= std.math.maxInt(u16))
                 .in_use
             else
                 .free;
@@ -235,7 +240,7 @@ fn parseXrefTable(
             }
 
             const obj_num_u64 = std.math.add(u64, first_obj, i) catch return XRefParseError.InvalidXrefTable;
-            if (obj_num_u64 > std.math.maxInt(u32) or gen > std.math.maxInt(u16)) {
+            if (obj_num_u64 > std.math.maxInt(u32)) {
                 return XRefParseError.InvalidXrefTable;
             }
             const obj_num: u32 = @intCast(obj_num_u64);
@@ -244,7 +249,7 @@ fn parseXrefTable(
             if (!xref.entries.contains(obj_num)) {
                 xref.entries.put(obj_num, .{
                     .offset = entry_offset,
-                    .gen_or_index = @intCast(gen),
+                    .gen_or_index = std.math.cast(u32, gen) orelse 0,
                     .entry_type = entry_type,
                 }) catch return XRefParseError.OutOfMemory;
             }

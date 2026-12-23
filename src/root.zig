@@ -30,6 +30,7 @@ pub const structtree = @import("structtree.zig");
 pub const markdown = @import("markdown.zig");
 pub const outline = @import("outline.zig");
 pub const geometry = @import("geometry.zig");
+pub const crypt = @import("crypt.zig");
 
 // Re-exports
 pub const Object = parser.Object;
@@ -287,18 +288,19 @@ pub const Document = struct {
             }
         };
 
-        // Check for encryption
-        if (self.xref_table.trailer.get("Encrypt") != null) {
+        // Open the document with the empty password if it is encrypted
+        if (self.isEncrypted()) self.openEncrypted(arena) catch |err| {
+            if (err == error.OutOfMemory) return err;
             if (!self.error_config.continue_on_parse_error) {
                 return error.EncryptedPdf;
             }
             try self.recordError(.{
                 .kind = .encrypted,
                 .offset = 0,
-                .message = "PDF is encrypted; text extraction will produce incorrect results",
+                .message = "PDF needs a password or uses an unsupported encryption",
             });
             // Still parse pages so page_count works, but extraction will be unreliable
-        }
+        };
 
         // Build page tree (uses arena for all allocations)
         const pages_slice = pagetree.buildPageTree(arena, self.data, &self.xref_table) catch |err| {
@@ -318,6 +320,26 @@ pub const Document = struct {
         for (pages_slice) |page| {
             try self.pages.append(self.allocator, page);
         }
+    }
+
+    fn openEncrypted(self: *Document, arena: std.mem.Allocator) !void {
+        const trailer = self.xref_table.trailer;
+        var cache = std.AutoHashMap(u32, Object).init(arena);
+        defer cache.deinit();
+        const object = switch (trailer.get("Encrypt").?) {
+            .reference => |ref| try pagetree.resolveRef(arena, self.data, &self.xref_table, ref, &cache),
+            else => |direct| direct,
+        };
+        if (object != .dict) return error.UnsupportedEncryption;
+        const id = switch (trailer.get("ID") orelse Object{ .null = {} }) {
+            .reference => |ref| try pagetree.resolveRef(arena, self.data, &self.xref_table, ref, &cache),
+            else => |direct| direct,
+        };
+        const first: []const u8 = if (id != .array or id.array.len == 0) "" else switch (id.array[0]) {
+            .string, .hex_string => |s| s,
+            else => "",
+        };
+        self.xref_table.decryptor = try crypt.Decryptor.init(object.dict, first);
     }
 
     fn recordError(self: *Document, record: ParseErrorRecord) !void {
@@ -478,6 +500,12 @@ pub const Document = struct {
     /// Check if the document is encrypted
     pub fn isEncrypted(self: *const Document) bool {
         return self.xref_table.trailer.get("Encrypt") != null;
+    }
+
+    /// Check if the document is encrypted and could not be decrypted: it needs
+    /// a password or uses an unsupported method. Its text would be wrong.
+    pub fn isLocked(self: *const Document) bool {
+        return self.isEncrypted() and self.xref_table.decryptor == null;
     }
 
     /// Get number of pages

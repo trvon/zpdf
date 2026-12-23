@@ -157,9 +157,8 @@ fn runExtract(allocator: std.mem.Allocator, args: []const []const u8) !void {
     };
     defer doc.close();
 
-    // Warn about encrypted PDFs
-    if (doc.isEncrypted()) {
-        std.debug.print("Warning: {s} is encrypted. Text extraction may produce incorrect results.\n", .{path});
+    if (doc.isLocked()) {
+        std.debug.print("Warning: {s} needs a password or uses an unsupported encryption. Its text will be wrong.\n", .{path});
     }
 
     // Setup output

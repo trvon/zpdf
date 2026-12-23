@@ -44,7 +44,7 @@ pub fn resolveRef(
     xref: *const XRefTable,
     ref: ObjRef,
     resolved_cache: *std.AutoHashMap(u32, Object),
-) !Object {
+) error{OutOfMemory}!Object {
     // Check cache first
     if (resolved_cache.get(ref.num)) |cached| {
         return cached;
@@ -60,8 +60,13 @@ pub fn resolveRef(
             var p = parser.Parser.initAt(allocator, data, @intCast(entry.offset));
             const indirect = p.parseIndirectObject() catch return Object{ .null = {} };
 
-            try resolved_cache.put(ref.num, indirect.obj);
-            return indirect.obj;
+            const object = if (xref.decryptor) |*decryptor|
+                try decryptor.decryptObject(allocator, data, indirect.obj, indirect.num, indirect.gen)
+            else
+                indirect.obj;
+
+            try resolved_cache.put(ref.num, object);
+            return object;
         },
         .compressed => {
             // Object is inside an object stream
@@ -76,19 +81,18 @@ fn resolveCompressedObject(
     xref: *const XRefTable,
     entry: xref_mod.XRefEntry,
     resolved_cache: *std.AutoHashMap(u32, Object),
-) !Object {
+) error{OutOfMemory}!Object {
     const objstm_num = std.math.cast(u32, entry.offset) orelse return Object{ .null = {} };
     const index = entry.gen_or_index;
 
     // Get the object stream
     const objstm_entry = xref.get(objstm_num) orelse return Object{ .null = {} };
     if (objstm_entry.entry_type != .in_use) return Object{ .null = {} };
-    if (objstm_entry.offset >= data.len) return Object{ .null = {} };
 
-    var p = parser.Parser.initAt(allocator, data, @intCast(objstm_entry.offset));
-    const indirect = p.parseIndirectObject() catch return Object{ .null = {} };
-
-    const stream = switch (indirect.obj) {
+    // Decrypts the stream if needed. The objects inside have no encryption of
+    // their own.
+    const container = try resolveRef(allocator, data, xref, .{ .num = objstm_num, .gen = 0 }, resolved_cache);
+    const stream = switch (container) {
         .stream => |s| s,
         else => return Object{ .null = {} },
     };
