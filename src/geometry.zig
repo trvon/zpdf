@@ -32,6 +32,154 @@ pub fn translate(tx: f64, ty: f64) Matrix {
     return .{ 1, 0, 0, 1, tx, ty };
 }
 
+fn length(x: f64, y: f64) f64 {
+    return @sqrt(x * x + y * y);
+}
+
+/// Follows the text position through a content stream, to tell whether shown
+/// text continues the word before it. Many producers place each word with Td
+/// or Tm and never show a space.
+pub const TextPen = struct {
+    ctm: Matrix = identity,
+    tm: Matrix = identity,
+    tlm: Matrix = identity,
+    size: f64 = 0,
+    leading: f64 = 0,
+    char_spacing: f64 = 0,
+    word_spacing: f64 = 0,
+    horizontal_scale: f64 = 1,
+    saved: [32]Saved = undefined,
+    depth: usize = 0,
+    /// The text shown last. Null at the start and after a written line break.
+    last: ?Shown = null,
+
+    const Saved = struct { ctm: Matrix, size: f64, leading: f64, char_spacing: f64, word_spacing: f64, horizontal_scale: f64 };
+    const Shown = struct {
+        /// End of the baseline, or its start if the advance is unknown.
+        point: [2]f64,
+        /// Unit vector along the baseline.
+        along: [2]f64,
+        em: f64,
+        /// How far the text went. Null if the font does not say.
+        advance: ?f64,
+        vertical: bool,
+    };
+
+    /// Applies an operator that moves text or changes its advance.
+    pub fn operator(self: *TextPen, op: []const u8, operands: anytype) void {
+        const n = operands.len;
+        if (op.len == 1) switch (op[0]) {
+            'q' => {
+                if (self.depth < self.saved.len) self.saved[self.depth] = .{
+                    .ctm = self.ctm,
+                    .size = self.size,
+                    .leading = self.leading,
+                    .char_spacing = self.char_spacing,
+                    .word_spacing = self.word_spacing,
+                    .horizontal_scale = self.horizontal_scale,
+                };
+                self.depth += 1;
+            },
+            'Q' => if (self.depth > 0) {
+                self.depth -= 1;
+                if (self.depth < self.saved.len) {
+                    const saved = self.saved[self.depth];
+                    self.ctm = saved.ctm;
+                    self.size = saved.size;
+                    self.leading = saved.leading;
+                    self.char_spacing = saved.char_spacing;
+                    self.word_spacing = saved.word_spacing;
+                    self.horizontal_scale = saved.horizontal_scale;
+                }
+            },
+            '\'' => self.nextLine(),
+            '"' => {
+                if (n >= 3) {
+                    self.word_spacing = operands[0].asNumber();
+                    self.char_spacing = operands[1].asNumber();
+                }
+                self.nextLine();
+            },
+            else => {},
+        };
+        if (op.len != 2) return;
+        if (op[0] == 'c' and op[1] == 'm' and n >= 6) self.ctm = mul(matrix(operands[n - 6 ..]), self.ctm);
+        if (op[0] == 'B' and op[1] == 'T') self.setLine(identity);
+        if (op[0] != 'T') return;
+        switch (op[1]) {
+            'f' => if (n >= 2) {
+                self.size = operands[1].asNumber();
+            },
+            'c' => if (n >= 1) {
+                self.char_spacing = operands[0].asNumber();
+            },
+            'w' => if (n >= 1) {
+                self.word_spacing = operands[0].asNumber();
+            },
+            'z' => if (n >= 1) {
+                self.horizontal_scale = operands[0].asNumber() / 100.0;
+            },
+            'L' => if (n >= 1) {
+                self.leading = operands[0].asNumber();
+            },
+            'd', 'D' => if (n >= 2) {
+                if (op[1] == 'D') self.leading = -operands[1].asNumber();
+                self.setLine(mul(translate(operands[0].asNumber(), operands[1].asNumber()), self.tlm));
+            },
+            'm' => if (n >= 6) self.setLine(matrix(operands[n - 6 ..])),
+            '*' => self.nextLine(),
+            else => {},
+        }
+    }
+
+    fn matrix(operands: anytype) Matrix {
+        var m: Matrix = undefined;
+        for (&m, 0..) |*value, i| value.* = operands[i].asNumber();
+        return m;
+    }
+
+    fn setLine(self: *TextPen, m: Matrix) void {
+        self.tlm = m;
+        self.tm = m;
+    }
+
+    fn nextLine(self: *TextPen) void {
+        self.setLine(mul(translate(0, -self.leading), self.tlm));
+    }
+
+    /// Call before text is shown. Returns the line break or space that belongs
+    /// between it and the text before it. `em_text` is 1 except in Type 3 fonts.
+    pub fn begin(self: *const TextPen, em_text: f64) ?u8 {
+        const last = self.last orelse return null;
+        const trm = mul(self.tm, self.ctm);
+        const dx = trm[4] - last.point[0];
+        const dy = trm[5] - last.point[1];
+        // A small superscript after normal text is not a new line.
+        const em = @max(last.em, em_text * @abs(self.size) * length(trm[2], trm[3]));
+        const along = dx * last.along[0] + dy * last.along[1];
+        const across = dy * last.along[0] - dx * last.along[1];
+        if (@abs(if (last.vertical) along else across) > 0.7 * em) return '\n';
+        const advance = last.advance orelse return null;
+        // A word space is at least about 0.2 em. Kerning is less. Text that
+        // starts before the last text did is another cell or column.
+        return if (along > 0.15 * em or along < -advance - 0.5 * em) ' ' else null;
+    }
+
+    /// Call after text is shown, with its advance in text space if known.
+    pub fn end(self: *TextPen, advance: ?f64, em_text: f64, vertical: bool) void {
+        if (advance) |tx| self.tm = mul(translate(tx, 0), self.tm);
+        const trm = mul(self.tm, self.ctm);
+        const len = length(trm[0], trm[1]);
+        self.last = .{
+            .point = .{ trm[4], trm[5] },
+            .along = if (len > 0) .{ trm[0] / len, trm[1] / len } else .{ 1, 0 },
+            .em = em_text * @abs(self.size) * length(trm[2], trm[3]),
+            .advance = if (advance) |tx| @abs(tx) * len else null,
+            .vertical = vertical,
+        };
+    }
+};
+
 /// Axis-aligned box of the rectangle [x0,x1] x [y0,y1] under m.
 pub fn boxOf(m: Matrix, x0: f64, y0: f64, x1: f64, y1: f64) [4]f64 {
     const corners = [_][2]f64{ apply(m, x0, y0), apply(m, x1, y0), apply(m, x0, y1), apply(m, x1, y1) };

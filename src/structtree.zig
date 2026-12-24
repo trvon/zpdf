@@ -480,6 +480,14 @@ pub const MarkedContentExtractor = struct {
         }
     }
 
+    /// Ends the word before, unless the text already does.
+    pub fn addSeparator(self: *MarkedContentExtractor) !void {
+        const mcid = self.currentMcid() orelse return;
+        const buf = self.content_by_mcid.getPtr(mcid) orelse return;
+        const text = buf.items;
+        if (text.len > 0 and !std.ascii.isWhitespace(text[text.len - 1])) try buf.append(self.allocator, ' ');
+    }
+
     /// Get text for an MCID
     pub fn getTextForMcid(self: *const MarkedContentExtractor, mcid: i32) ?[]const u8 {
         if (self.content_by_mcid.get(mcid)) |buf| {
