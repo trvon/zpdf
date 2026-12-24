@@ -316,6 +316,37 @@ pub const FontEncoding = struct {
         return g;
     }
 
+    /// Height of one em in text space. Type 3 glyph space is arbitrary, so the
+    /// size given with Tf says nothing there: its FontBBox does.
+    pub fn emText(self: *const FontEncoding) f64 {
+        if (!self.is_type3) return 1;
+        const height = @abs((self.metrics.ascender - self.metrics.descender) * self.font_matrix[3]);
+        return if (height > 0) height else @abs(self.font_matrix[3]) * 1000;
+    }
+
+    /// The advance of the glyph at data[i..], without its text.
+    pub fn nextAdvance(self: *const FontEncoding, data: []const u8, i: usize) ?struct { bytes: u8, width: f64, is_space_code: bool } {
+        if (i >= data.len) return null;
+        const code = self.readCharCode(data[i..]) orelse return null;
+        var text: []const u8 = "";
+        var buf: [4]u8 = undefined;
+        // Only the standard fonts look their widths up by character.
+        if (!self.has_widths and !self.is_composite) {
+            const len = std.unicode.utf8Encode(self.codepoint_map[@intCast(code.value & 0xFF)], &buf) catch 0;
+            text = buf[0..len];
+        }
+        return .{
+            .bytes = code.bytes_consumed,
+            .width = self.glyphWidth(code.value, text),
+            .is_space_code = code.bytes_consumed == 1 and code.value == 32,
+        };
+    }
+
+    /// The font says how wide its glyphs are, or is a standard font.
+    pub fn hasAdvances(self: *const FontEncoding) bool {
+        return self.has_widths or self.is_composite or self.std14_family != null;
+    }
+
     /// Advance width in glyph space for a character code.
     pub fn glyphWidth(self: *const FontEncoding, code: u32, text_utf8: []const u8) f64 {
         if (self.is_composite) {

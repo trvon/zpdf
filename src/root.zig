@@ -2069,6 +2069,8 @@ const ExtractionMode = union(enum) {
     stream: struct {
         resources: ?Object.Dict,
         ctx: ?*const ExtractionContext,
+        /// Position on entry. Form XObjects continue from the caller's.
+        pen: ?*geometry.TextPen = null,
     },
     /// Collect spans with bounding boxes
     bounds: *interpreter.SpanCollector,
@@ -2167,16 +2169,22 @@ fn extractContentStream(
     var operand_count: usize = 0;
 
     var current_font: ?*const encoding.FontEncoding = null;
-    var prev_x: f64 = 0;
-    var prev_y: f64 = 0;
     var current_x: f64 = 0;
     var current_y: f64 = 0;
     var font_size: f64 = 12;
-    // Track the font size of the last shown text for newline threshold.
-    // Superscripts/subscripts switch to a smaller Tf *before* their Tm, so
-    // using raw font_size would make the threshold too small and produce
-    // spurious newlines for every super/subscript.
-    var last_text_font_size: f64 = 12;
+    // Where text lands, to tell a new line or word from one that goes on.
+    var pen: geometry.TextPen = .{};
+    if (mode == .stream) {
+        if (mode.stream.pen) |entry| pen = entry.*;
+    }
+    defer if (mode == .stream) {
+        if (mode.stream.pen) |entry| entry.last = pen.last;
+    };
+
+    // The font belongs to the graphics state, so Q brings the earlier one back.
+    var saved_fonts: [32]?*const encoding.FontEncoding = undefined;
+    var saved_sizes: [32]f64 = undefined;
+    var depth: usize = 0;
 
     var key_buf: [256]u8 = undefined;
 
@@ -2191,7 +2199,23 @@ fn extractContentStream(
 
         // token is an operator
         const op = token.operator;
+        if (mode != .bounds) pen.operator(op, operands[0..operand_count]);
         if (op.len > 0) switch (op[0]) {
+            'q' => if (op.len == 1) {
+                if (depth < saved_fonts.len) {
+                    saved_fonts[depth] = current_font;
+                    saved_sizes[depth] = font_size;
+                }
+                depth += 1;
+            },
+            'Q' => if (op.len == 1 and depth > 0) {
+                depth -= 1;
+                if (depth < saved_fonts.len) {
+                    current_font = saved_fonts[depth];
+                    font_size = saved_sizes[depth];
+                    if (mode == .bounds) mode.bounds.setFontSize(font_size);
+                }
+            },
             'B' => switch (mode) {
                 .stream => if (op.len == 2 and op[1] == 'T') {},
                 .bounds => {},
@@ -2222,7 +2246,7 @@ fn extractContentStream(
             'D' => switch (mode) {
                 .stream => |s| if (op.len == 2 and op[1] == 'o') {
                     if (operand_count >= 1 and operands[0] == .name) {
-                        try handleDoOperator(operands[0].name, s.resources, s.ctx, writer);
+                        try handleDoOperator(operands[0].name, s.resources, s.ctx, &pen, writer);
                     }
                 },
                 .bounds, .structured => {},
@@ -2239,18 +2263,7 @@ fn extractContentStream(
                 },
                 'd', 'D' => if (operand_count >= 2) {
                     switch (mode) {
-                        .stream => {
-                            const wmode = if (current_font) |f| f.wmode else 0;
-                            const displacement = if (wmode == 1) operands[0].asNumber() else operands[1].asNumber();
-                            // Use max(font_size, last_text_font_size) so that a small
-                            // superscript font doesn't shrink the line-break threshold
-                            // below the displacement used for super/subscript positioning.
-                            const ref_size = @max(font_size, last_text_font_size);
-                            if (@abs(displacement) > ref_size * 0.7 and prev_y != 0) {
-                                try writer.writeByte('\n');
-                            }
-                            prev_y = operands[1].asNumber();
-                        },
+                        .stream => {},
                         .bounds => |collector| {
                             current_x += operands[0].asNumber();
                             current_y += operands[1].asNumber();
@@ -2262,17 +2275,7 @@ fn extractContentStream(
                 },
                 'm' => if (operand_count >= 6) {
                     switch (mode) {
-                        .stream => {
-                            const wmode = if (current_font) |f| f.wmode else 0;
-                            const new_pos = if (wmode == 1) operands[4].asNumber() else operands[5].asNumber();
-                            const prev_pos = if (wmode == 1) prev_x else prev_y;
-                            const ref_size = @max(font_size, last_text_font_size);
-                            if (@abs(new_pos - prev_pos) > ref_size * 0.7 and prev_pos != 0) {
-                                try writer.writeByte('\n');
-                            }
-                            prev_x = operands[4].asNumber();
-                            prev_y = operands[5].asNumber();
-                        },
+                        .stream => {},
                         .bounds => |collector| {
                             current_x = operands[4].asNumber();
                             current_y = operands[5].asNumber();
@@ -2283,18 +2286,22 @@ fn extractContentStream(
                     }
                 },
                 '*' => switch (mode) {
-                    .stream => try writer.writeByte('\n'),
+                    .stream => {
+                        try writer.writeByte('\n');
+                        pen.last = null;
+                    },
                     .bounds => |collector| try collector.flush(),
                     .structured => {},
                 },
                 'j' => if (operand_count >= 1) {
                     switch (mode) {
                         .stream => {
+                            if (separator(&pen, operands[0], current_font)) |c| try writer.writeByte(c);
                             try writeTextWithFont(operands[0], current_font, writer);
-                            last_text_font_size = font_size;
                         },
                         .bounds => |collector| try writeTextWithFont(operands[0], current_font, collector),
                         .structured => |extractor| {
+                            if (separator(&pen, operands[0], current_font) != null) try extractor.addSeparator();
                             text_pos = 0;
                             writeTextToBuffer(operands[0], current_font, &text_buf, &text_pos);
                             if (text_pos > 0) try extractor.addText(text_buf[0..text_pos]);
@@ -2304,11 +2311,12 @@ fn extractContentStream(
                 'J' => if (operand_count >= 1) {
                     switch (mode) {
                         .stream => {
+                            if (separator(&pen, operands[0], current_font)) |c| try writer.writeByte(c);
                             try writeTJArrayWithFont(operands[0], current_font, writer);
-                            last_text_font_size = font_size;
                         },
                         .bounds => |collector| try writeTJArrayToCollector(operands[0], current_font, collector),
                         .structured => |extractor| {
+                            if (separator(&pen, operands[0], current_font) != null) try extractor.addSeparator();
                             text_pos = 0;
                             writeTJArrayToBuffer(operands[0], current_font, &text_buf, &text_pos);
                             if (text_pos > 0) try extractor.addText(text_buf[0..text_pos]);
@@ -2321,14 +2329,16 @@ fn extractContentStream(
                 switch (mode) {
                     .stream => {
                         try writer.writeByte('\n');
+                        pen.last = null;
+                        _ = separator(&pen, operands[0], current_font);
                         try writeTextWithFont(operands[0], current_font, writer);
-                        last_text_font_size = font_size;
                     },
                     .bounds => |collector| {
                         try collector.flush();
                         try writeTextWithFont(operands[0], current_font, collector);
                     },
                     .structured => |extractor| {
+                        if (separator(&pen, operands[0], current_font) != null) try extractor.addSeparator();
                         text_pos = 0;
                         writeTextToBuffer(operands[0], current_font, &text_buf, &text_pos);
                         if (text_pos > 0) try extractor.addText(text_buf[0..text_pos]);
@@ -2339,14 +2349,16 @@ fn extractContentStream(
                 switch (mode) {
                     .stream => {
                         try writer.writeByte('\n');
+                        pen.last = null;
+                        _ = separator(&pen, operands[2], current_font);
                         try writeTextWithFont(operands[2], current_font, writer);
-                        last_text_font_size = font_size;
                     },
                     .bounds => |collector| {
                         try collector.flush();
                         try writeTextWithFont(operands[2], current_font, collector);
                     },
                     .structured => |extractor| {
+                        if (separator(&pen, operands[2], current_font) != null) try extractor.addSeparator();
                         text_pos = 0;
                         writeTextToBuffer(operands[2], current_font, &text_buf, &text_pos);
                         if (text_pos > 0) try extractor.addText(text_buf[0..text_pos]);
@@ -2358,6 +2370,33 @@ fn extractContentStream(
 
         operand_count = 0;
     }
+}
+
+/// Moves the pen over a shown string or TJ array. Returns what separates it
+/// from the text before it, if anything does.
+fn separator(pen: *geometry.TextPen, operand: interpreter.Operand, font: ?*const encoding.FontEncoding) ?u8 {
+    const em_text = if (font) |f| f.emText() else 1;
+    const break_byte = pen.begin(em_text);
+    const items: []const interpreter.Operand = if (operand == .array) operand.array else &.{operand};
+    // Without real widths the end of the text is a guess, so only a new line counts.
+    var known = font != null and font.?.wmode == 0 and font.?.hasAdvances();
+    var width: f64 = 0;
+    for (items) |item| switch (item) {
+        .string, .hex_string => |data| if (known) {
+            const enc = font.?;
+            var i: usize = 0;
+            while (enc.nextAdvance(data, i)) |g| {
+                i += g.bytes;
+                width += g.width * enc.font_matrix[0] * pen.size + pen.char_spacing;
+                if (g.is_space_code) width += pen.word_spacing;
+            }
+        },
+        .number => |n| width -= n / 1000.0 * pen.size,
+        else => {},
+    };
+    if (!std.math.isFinite(width)) known = false;
+    pen.end(if (known) width * pen.horizontal_scale else null, em_text, if (font) |f| f.wmode == 1 else false);
+    return break_byte;
 }
 
 /// Graphics state used by the glyph interpreter (the part of the PDF
@@ -2656,6 +2695,7 @@ fn handleDoOperator(
     xobject_name: []const u8,
     resources: ?Object.Dict,
     maybe_ctx: ?*const ExtractionContext,
+    pen: *geometry.TextPen,
     writer: anytype,
 ) anyerror!void {
     // No context means XObject resolution is unavailable; skip silently
@@ -2737,9 +2777,24 @@ fn handleDoOperator(
         .forms = ctx.forms,
     };
 
+    var form_pen = geometry.TextPen{ .ctm = pen.ctm, .last = pen.last };
+    if (xobj_resolved.dict.getArray("Matrix")) |m| {
+        if (m.len == 6) {
+            var mat: geometry.Matrix = undefined;
+            for (m, 0..) |v, idx| mat[idx] = switch (v) {
+                .integer => |n| @floatFromInt(n),
+                .real => |n| n,
+                else => geometry.identity[idx],
+            };
+            form_pen.ctm = geometry.mul(mat, pen.ctm);
+        }
+    }
+    defer pen.last = form_pen.last;
+
     extractContentStream(form_content, .{ .stream = .{
         .resources = form_resources,
         .ctx = &child_ctx,
+        .pen = &form_pen,
     } }, ctx.font_cache, ctx.page_num, ctx.scratch_allocator, writer) catch |err| {
         if (err == error.OutOfMemory) return err;
         // Domain errors (corrupt/unsupported stream): skip silently

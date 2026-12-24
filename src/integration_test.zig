@@ -1363,3 +1363,43 @@ fn capiExtractAllPages(allocator: std.mem.Allocator, pdf: []const u8) ![]u8 {
     }
     return out.toOwnedSlice(allocator);
 }
+
+fn expectContentText(content: []const u8, expected: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const pdf_data = try testpdf.generateContentPdf(allocator, content);
+    defer allocator.free(pdf_data);
+    const doc = try zpdf.Document.openFromMemory(allocator, pdf_data, zpdf.ErrorConfig.permissive());
+    defer doc.close();
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(allocator);
+    try doc.extractText(0, compat.arrayListWriter(&output, allocator));
+    try std.testing.expectEqualStrings(expected, std.mem.trim(u8, output.items, " \n"));
+}
+
+test "words placed with Td and Tm are separated" {
+    // Helvetica: "you" is 1.612 em wide, "for" 1.167 em.
+    try expectContentText("BT /F1 10 Tf 50 700 Td (you) Tj 19 0 Td (did) Tj ET", "you did");
+    // The size is in the matrix, and the baseline runs up the page.
+    try expectContentText("BT /F1 1 Tf 0 10 -10 0 50 100 Tm (you) Tj 0 10 -10 0 50 119 Tm (did) Tj ET", "you did");
+    // Each word has its own text object under its own transform.
+    try expectContentText("q 1 0 0 1 50 700 cm BT /F1 10 Tf (you) Tj ET Q q 1 0 0 1 69 700 cm BT /F1 10 Tf (did) Tj ET Q", "you did");
+    // Another table cell to the left.
+    try expectContentText("BT /F1 10 Tf 200 700 Td (right) Tj -150 0 Td (left) Tj ET", "right left");
+}
+
+test "a sideways move does not hide the next line" {
+    try expectContentText("BT /F1 10 Tf 50 700 Td (you) Tj 19 0 Td (for) Tj -19 -12 Td (your) Tj ET", "you for\nyour");
+}
+
+test "Q brings the font back" {
+    // Without the font of "you" the gap after it is unknown.
+    try expectContentText("BT /F1 10 Tf 50 700 Td q /F9 9 Tf Q (you) Tj 19 0 Td (did) Tj ET", "you did");
+}
+
+test "parts of one word stay together" {
+    // Kerning by Td, and a space that is shown.
+    try expectContentText("BT /F1 10 Tf 50 700 Td (you) Tj 15.5 0 Td (r) Tj ET", "your");
+    try expectContentText("BT /F1 10 Tf 50 700 Td (you ) Tj 18.9 0 Td (did) Tj ET", "you did");
+    // Letter spacing is part of the advance.
+    try expectContentText("BT /F1 10 Tf 3 Tc 50 700 Td (you) Tj 25.1 0 Td (r) Tj ET", "your");
+}
